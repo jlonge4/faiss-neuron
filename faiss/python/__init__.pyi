@@ -4599,6 +4599,94 @@ def gpu_profiler_start() -> None: ...
 def gpu_profiler_stop() -> None: ...
 def gpu_sync_all_devices() -> None: ...
 
+# Neuron (AWS Trainium / Inferentia) backend, from neuron_wrappers.py
+def get_num_neurons() -> int: ...
+
+class StandardNeuronResources:
+    backend: str
+    def __init__(self, backend: str = "auto") -> None: ...
+    def getBackend(self) -> str: ...
+
+class NeuronIndexConfig:
+    device: int
+    storage_dtype: str
+    chunk_w: int
+    block: int
+    def __init__(self) -> None: ...
+
+class NeuronIndexFlatConfig(NeuronIndexConfig): ...
+
+class NeuronClonerOptions:
+    storage_dtype: str
+    verbose: bool
+    def __init__(self) -> None: ...
+
+class NeuronIndexFlat:
+    d: int
+    ntotal: int
+    metric_type: int
+    is_trained: bool
+    verbose: bool
+    def __init__(
+        self,
+        res: StandardNeuronResources,
+        d_or_index: int | IndexFlat,
+        metric: int | None = None,
+        config: NeuronIndexFlatConfig | None = None,
+    ) -> None: ...
+    def getDevice(self) -> int: ...
+    def getResources(self) -> StandardNeuronResources: ...
+    def train(self, x: npt.NDArray[np.float32]) -> None: ...
+    def reset(self) -> None: ...
+    def add(self, x: npt.NDArray[np.float32]) -> None: ...
+    def search(
+        self,
+        x: npt.NDArray[np.float32],
+        k: int,
+        *,
+        params: SearchParameters | None = None,
+        D: npt.NDArray[np.float32] | None = None,
+        I: npt.NDArray[np.int64] | None = None,
+    ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.int64]]: ...
+    def reconstruct(self, key: int) -> npt.NDArray[np.float32]: ...
+    def reconstruct_n(self, n0: int = 0, ni: int = -1) -> npt.NDArray[np.float32]: ...
+    def copyFrom(self, index: IndexFlat) -> None: ...
+    def copyTo(self, index: IndexFlat) -> None: ...
+
+class NeuronIndexFlatL2(NeuronIndexFlat):
+    def __init__(
+        self,
+        res: StandardNeuronResources,
+        d_or_index: int | IndexFlat,
+        config: NeuronIndexFlatConfig | None = None,
+    ) -> None: ...
+
+class NeuronIndexFlatIP(NeuronIndexFlat):
+    def __init__(
+        self,
+        res: StandardNeuronResources,
+        d_or_index: int | IndexFlat,
+        config: NeuronIndexFlatConfig | None = None,
+    ) -> None: ...
+
+def index_cpu_to_neuron(
+    provider: StandardNeuronResources,
+    device: int,
+    index: Index,
+    options: NeuronClonerOptions | None = None,
+) -> NeuronIndexFlat: ...
+def index_neuron_to_cpu(neuron_index: NeuronIndexFlat) -> IndexFlat: ...
+def knn_neuron(
+    res: StandardNeuronResources,
+    xq: npt.NDArray[np.float32],
+    xb: npt.NDArray[np.float32],
+    k: int,
+    D: npt.NDArray[np.float32] | None = None,
+    I: npt.NDArray[np.int64] | None = None,
+    metric: int = ...,
+    device: int = 0,
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.int64]]: ...
+
 # Distance computation globals
 distance_compute_blas_threshold: int
 distance_compute_blas_query_bs: int

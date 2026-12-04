@@ -326,6 +326,9 @@ configure_file(__init__.py __init__.py COPYONLY)
 configure_file(loader.py loader.py COPYONLY)
 configure_file(class_wrappers.py class_wrappers.py COPYONLY)
 configure_file(extra_wrappers.py extra_wrappers.py COPYONLY)
+configure_file(neuron_wrappers.py neuron_wrappers.py COPYONLY)
+configure_file(neuron_kernels.py neuron_kernels.py COPYONLY)
+configure_file(neuron_emulate.py neuron_emulate.py COPYONLY)
 configure_file(array_conversions.py array_conversions.py COPYONLY)
 configure_file(__init__.pyi __init__.pyi COPYONLY)
 configure_file(py.typed py.typed COPYONLY)
@@ -399,6 +402,9 @@ install(FILES
   "${CMAKE_CURRENT_SOURCE_DIR}/loader.py"
   "${CMAKE_CURRENT_SOURCE_DIR}/class_wrappers.py"
   "${CMAKE_CURRENT_SOURCE_DIR}/extra_wrappers.py"
+  "${CMAKE_CURRENT_SOURCE_DIR}/neuron_wrappers.py"
+  "${CMAKE_CURRENT_SOURCE_DIR}/neuron_kernels.py"
+  "${CMAKE_CURRENT_SOURCE_DIR}/neuron_emulate.py"
   "${CMAKE_CURRENT_SOURCE_DIR}/array_conversions.py"
   DESTINATION faiss
 )

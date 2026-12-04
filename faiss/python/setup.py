@@ -19,6 +19,9 @@ shutil.copyfile("__init__.py", "faiss/__init__.py")
 shutil.copyfile("loader.py", "faiss/loader.py")
 shutil.copyfile("class_wrappers.py", "faiss/class_wrappers.py")
 shutil.copyfile("extra_wrappers.py", "faiss/extra_wrappers.py")
+shutil.copyfile("neuron_wrappers.py", "faiss/neuron_wrappers.py")
+shutil.copyfile("neuron_kernels.py", "faiss/neuron_kernels.py")
+shutil.copyfile("neuron_emulate.py", "faiss/neuron_emulate.py")
 shutil.copyfile("array_conversions.py", "faiss/array_conversions.py")
 
 if os.path.exists("__init__.pyi"):

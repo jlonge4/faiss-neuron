@@ -35,7 +35,12 @@ classifiers = [
   "Programming Language :: Python :: 3.14",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-dependencies = ["numpy>=1.25", "packaging"]
+dependencies = ["numpy>=1.25", "packaging", "ml_dtypes>=0.3"]
+
+[project.optional-dependencies]
+# NKI comes from the Neuron package repository:
+#   pip install nki --extra-index-url https://pip.repos.neuron.amazonaws.com
+neuron = ["nki"]
 
 [project.urls]
 Homepage = "https://github.com/facebookresearch/faiss"

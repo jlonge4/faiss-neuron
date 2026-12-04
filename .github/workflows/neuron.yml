@@ -1,0 +1,39 @@
+name: neuron
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    env:
+      NEURON_PLATFORM_TARGET_OVERRIDE: trn2
+      NEURON_LOGICAL_NC_CONFIG: "1"
+      FAISS_NEURON_REQUIRE_NKI: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libopenblas-dev ninja-build
+          pip install "swig>=4.2,<5" numpy ml_dtypes pytest scipy
+      - name: Build Faiss (CPU) and Python bindings
+        run: |
+          cmake -B build -G Ninja \
+            -DFAISS_ENABLE_PYTHON=ON -DFAISS_ENABLE_EXTRAS=OFF -DBUILD_TESTING=OFF \
+            -DFAISS_ENABLE_MKL=OFF -DFAISS_OPT_LEVEL=generic \
+            -DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE=$(which python) .
+          ninja -C build swigfaiss
+          pip install build/faiss/python
+      - name: Install NKI (CPU simulator)
+        run: pip install nki --extra-index-url https://pip.repos.neuron.amazonaws.com
+      - name: Neuron tests (emulator + nki.simulate)
+        working-directory: tests
+        run: pytest -q -rs test_neuron.py
+      - name: Core CPU smoke tests
+        working-directory: tests
+        run: pytest -q test_index.py test_factory.py test_io.py

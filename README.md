@@ -1,3 +1,78 @@
+# Faiss for AWS Neuron
+
+This repository is [Faiss](https://github.com/facebookresearch/faiss) with the GPU
+backends (CUDA, ROCm, cuVS, Metal) removed and an AWS Neuron (Trainium / Inferentia)
+backend added. Everything else is upstream Faiss, unchanged; `UPSTREAM` records the
+upstream commit it was copied from. The upstream README follows below. Ignore its GPU
+sections, which do not apply here.
+
+```python
+import faiss
+
+res = faiss.StandardNeuronResources()          # backend: auto | neuron | simulate | emulate
+index = faiss.NeuronIndexFlatL2(res, d)        # or NeuronIndexFlatIP
+index.add(xb)
+D, I = index.search(xq, k)
+
+index = faiss.index_cpu_to_neuron(res, 0, cpu_index)   # IndexFlat / IndexFlatL2 / IndexFlatIP
+cpu_index = faiss.index_neuron_to_cpu(index)
+D, I = faiss.knn_neuron(res, xq, xb, k)
+```
+
+The Neuron API follows the GPU one it replaces (`StandardGpuResources` → `StandardNeuronResources`,
+`GpuIndexFlatL2` → `NeuronIndexFlatL2`, `index_cpu_to_gpu` → `index_cpu_to_neuron`, `knn_gpu` → `knn_neuron`).
+
+### How it works
+
+The backend is Python plus an NKI kernel, in `faiss/python/neuron_wrappers.py`,
+`neuron_kernels.py` and `neuron_emulate.py`. The C++ library is the upstream CPU build.
+
+- `flash_topk_kernel` fuses scoring and selection. The TensorEngine scores a database chunk
+  against 128 queries in PSUM. The VectorEngine runs `max8` + `nc_match_replace8` rounds to keep
+  the chunk's top-k, so the `[nq, nb]` distance matrix never touches HBM. The host merges
+  the per-chunk candidates.
+- L2 and IP use the same kernel: each stored vector carries a bias row pair
+  (`0` for IP, `-‖x‖²` split hi/lo for L2) and each query a matching pair of ones.
+- The database is stored transposed (`[d, N]`) in bf16 (default) or fp32. Capacity grows in fixed
+  blocks and query batches are bucketed, so the kernel compiles for few shapes.
+
+### Backends
+
+| backend | runs on | needs |
+|---|---|---|
+| `neuron` | NeuronCore via `nki.execute` | Trainium/Inferentia instance, `nki` |
+| `simulate` | NKI CPU simulator via `nki.simulate` | `nki` |
+| `emulate` | NumPy mirror of the kernel | nothing extra |
+
+`auto` picks `neuron` when `/dev/neuron0` exists, `simulate` when only `nki` is installed,
+otherwise `emulate`.
+
+### Status
+
+| | |
+|---|---|
+| `NeuronIndexFlat{,L2,IP}`, cloners, `knn_neuron` | done |
+| Kernel in `nki.simulate` (nki 0.8, trn2 target) | passing in CI |
+| Kernel compiled with `neuronx-cc` and run on trn2 | not yet |
+| Sharding across NeuronCores, IVF-Flat, on-device merge | planned |
+
+Neuron indexes are Python objects, not C++ `faiss::Index` subclasses, so they can't be nested
+inside C++ meta-indexes (`IndexIDMap`, `IndexShards`, `IndexRefine`). This is the same limit
+the GPU indexes had for serialization: convert to CPU with `index_neuron_to_cpu` first.
+
+### Build
+
+```bash
+cmake -B build -DFAISS_ENABLE_PYTHON=ON -DBUILD_TESTING=OFF .
+make -C build -j swigfaiss
+pip install build/faiss/python
+pip install nki --extra-index-url https://pip.repos.neuron.amazonaws.com   # simulate / neuron backends
+pytest tests/test_neuron.py
+python benchs/bench_neuron_flat.py --backend neuron --nb 1000000 --nq 1024 --d 768
+```
+
+---
+
 # Faiss
 
 Faiss is a library for efficient similarity search and clustering of dense vectors. It contains algorithms that search in sets of vectors of any size, up to ones that possibly do not fit in RAM. It also contains supporting code for evaluation and parameter tuning. Faiss is written in C++ with complete wrappers for Python/numpy. Some of the most useful algorithms are implemented on the GPU. It is developed primarily at Meta's [Fundamental AI Research](https://ai.facebook.com/) group.

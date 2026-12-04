@@ -1,3 +1,7 @@
+> **This repository has no GPU backend.** The conda packages and GPU, cuVS and ROCm build
+> options below are upstream's and do not apply. Build from source as described in
+> README.md; the Neuron backend needs only `pip install nki`.
+
 # Installing Faiss via conda
 
 The supported way to install Faiss is through [conda](https://docs.conda.io).

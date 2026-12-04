@@ -19,6 +19,7 @@ from .loader import *
 
 # additional wrappers
 from faiss import class_wrappers
+from faiss.neuron_wrappers import *
 from faiss.array_conversions import *
 from faiss.extra_wrappers import (
     kmin,

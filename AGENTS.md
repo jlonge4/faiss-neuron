@@ -22,7 +22,7 @@ Write "Faiss", not "FAISS", in any comment or doc, and correct existing mis-capi
 Build from the repository root with CMake (options in `INSTALL.md`):
 
 ```bash
-cmake -B build -DFAISS_ENABLE_GPU=OFF .  # GPU (on by default) needs CUDA; drop the flag if you have it
+cmake -B build .                         # CPU build; the Neuron backend is pure Python (faiss/python/neuron_*.py)
 make -C build -j faiss                   # core library
 make -C build -j swigfaiss               # Python bindings
 make -C build test                       # C++ tests
