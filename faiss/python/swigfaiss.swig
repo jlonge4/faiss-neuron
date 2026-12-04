@@ -9,10 +9,9 @@
 
 // This file describes the C++-scripting language bridge for Python (and formerly Lua).
 // It contains mainly includes and a few macros. There are
-// 2 preprocessor macros of interest:
+// 1 preprocessor macro of interest:
 
 // SWIGPYTHON: Python-specific code
-// GPU_WRAPPER: also compile interfaces for GPU.
 
 %module swigfaiss;
 
@@ -372,9 +371,6 @@ namespace faiss {
 %template(OnDiskOneListVector) std::vector<faiss::OnDiskOneList>;
 #endif // !SWIGWIN
 
-#ifdef GPU_WRAPPER
-%template(GpuResourcesVector) std::vector<faiss::gpu::GpuResourcesProvider*>;
-#endif
 
 // produces an error on the Mac
 %ignore faiss::hamming;
@@ -404,153 +400,6 @@ void gpu_profiler_start();
 void gpu_profiler_stop();
 void gpu_sync_all_devices();
 
-#ifdef GPU_WRAPPER
-
-%shared_ptr(faiss::gpu::GpuResources);
-%shared_ptr(faiss::gpu::StandardGpuResourcesImpl);
-
-%{
-
-#include <faiss/gpu/StandardGpuResources.h>
-#include <faiss/gpu/GpuIndicesOptions.h>
-#include <faiss/gpu/GpuClonerOptions.h>
-#include <faiss/gpu/GpuIndex.h>
-#include <faiss/gpu/GpuIndexFlat.h>
-#include <faiss/gpu/GpuIndexIVF.h>
-#include <faiss/gpu/GpuIndexIVFPQ.h>
-#include <faiss/gpu/GpuIndexIVFFlat.h>
-#include <faiss/gpu/GpuIndexIVFScalarQuantizer.h>
-#include <faiss/gpu/GpuIndexBinaryFlat.h>
-#include <faiss/gpu/GpuAutoTune.h>
-#include <faiss/gpu/GpuCloner.h>
-#include <faiss/gpu/GpuDistance.h>
-#include <faiss/gpu/GpuIcmEncoder.h>
-
-int get_num_gpus()
-{
-    return faiss::gpu::getNumDevices();
-}
-
-void gpu_profiler_start()
-{
-    return faiss::gpu::profilerStart();
-}
-
-void gpu_profiler_stop()
-{
-    return faiss::gpu::profilerStop();
-}
-
-void gpu_sync_all_devices()
-{
-    return faiss::gpu::synchronizeAllDevices();
-}
-
-%}
-
-%template() std::pair<int, uint64_t>;
-%template() std::map<std::string, std::pair<int, uint64_t> >;
-%template() std::map<int, std::map<std::string, std::pair<int, uint64_t> > >;
-
-// causes weird wrapper bug
-%ignore *::allocMemoryHandle;
-%ignore faiss::gpu::GpuMemoryReservation;
-%ignore faiss::gpu::GpuMemoryReservation::operator=(GpuMemoryReservation&&);
-%ignore faiss::gpu::AllocType;
-
-%include  <faiss/gpu/GpuResources.h>
-%include  <faiss/gpu/StandardGpuResources.h>
-
-#ifdef FAISS_ENABLE_ROCM
-
-typedef ihipStream_t* hipStream_t;
-
-%inline %{
-
-// interop between pytorch exposed hipStream_t and faiss
-hipStream_t cast_integer_to_cudastream_t(int64_t x) {
-  return (hipStream_t) x;
-}
-
-int64_t cast_cudastream_t_to_integer(hipStream_t x) {
-  return (int64_t) x;
-}
-
-%}
-
-#else // FAISS_ENABLE_ROCM
-
-#ifdef FAISS_ENABLE_CUVS
-%shared_ptr(faiss::gpu::IVFPQBuildCagraConfig);
-%shared_ptr(faiss::gpu::IVFPQSearchCagraConfig);
-
-%{
-
-#include <faiss/gpu/Dataset.h>
-#include <faiss/gpu/GpuIndexCagra.h>
-#include <faiss/gpu/GpuIndexBinaryCagra.h>
-#include <utility>
-
-%}
-#endif // FAISS_ENABLE_CUVS
-
-typedef CUstream_st* cudaStream_t;
-
-%inline %{
-
-// interop between pytorch exposed cudaStream_t and faiss
-cudaStream_t cast_integer_to_cudastream_t(int64_t x) {
-  return (cudaStream_t) x;
-}
-
-int64_t cast_cudastream_t_to_integer(cudaStream_t x) {
-  return (int64_t) x;
-}
-
-%}
-
-#endif // FAISS_ENABLE_ROCM
-#elif defined(FAISS_ENABLE_METAL)
-
-%{
-#include <faiss/gpu_metal/MetalPythonBridge.h>
-
-int get_num_gpus()
-{
-    return faiss::gpu_metal::get_num_gpus();
-}
-
-void gpu_profiler_start()
-{
-    return faiss::gpu_metal::gpu_profiler_start();
-}
-
-void gpu_profiler_stop()
-{
-    return faiss::gpu_metal::gpu_profiler_stop();
-}
-
-void gpu_sync_all_devices()
-{
-    return faiss::gpu_metal::gpu_sync_all_devices();
-}
-%}
-
-%ignore faiss::gpu_metal::get_num_gpus;
-%ignore faiss::gpu_metal::gpu_profiler_start;
-%ignore faiss::gpu_metal::gpu_profiler_stop;
-%ignore faiss::gpu_metal::gpu_sync_all_devices;
-
-%rename(StandardGpuResources) faiss::gpu_metal::StandardMetalResourcesHolder;
-
-%newobject faiss::gpu_metal::index_cpu_to_gpu;
-%newobject faiss::gpu_metal::index_gpu_to_cpu;
-%newobject faiss::gpu_metal::index_binary_cpu_to_gpu;
-%newobject faiss::gpu_metal::index_binary_gpu_to_cpu;
-
-%include <faiss/gpu_metal/MetalPythonBridge.h>
-
-#else // no GPU backend
 
 %{
 int get_num_gpus()
@@ -572,7 +421,6 @@ void gpu_sync_all_devices()
 %}
 
 
-#endif // GPU_WRAPPER / FAISS_ENABLE_METAL
 
 // order matters because includes are not recursive
 
@@ -823,76 +671,6 @@ void gpu_sync_all_devices()
 %include  <faiss/svs/IndexSVSIVFLeanVec.h>
 #endif // FAISS_ENABLE_SVS
 
-#ifdef GPU_WRAPPER
-
-// quiet SWIG warnings
-%ignore faiss::gpu::GpuIndexIVF::GpuIndexIVF;
-
-%include  <faiss/gpu/GpuIndicesOptions.h>
-%include  <faiss/gpu/GpuClonerOptions.h>
-%include  <faiss/gpu/GpuIndex.h>
-#ifdef FAISS_ENABLE_CUVS
-// IVFPQSearchCagraConfig.lut_dtype and .internal_distance_dtype are typed as
-// cudaDataType_t (a C enum from <library_types.h>). Without an int typemap
-// SWIG generates accessors that read/write a cudaDataType_t* SwigPyObject,
-// which Python users cannot construct, so the fields are effectively
-// read-only from Python and the documented values (CUDA_R_16F, CUDA_R_8U)
-// are not exported. Treat cudaDataType_t as int for SWIG and expose the
-// relevant enum values so:
-//
-//     c = faiss.IVFPQSearchCagraConfig()
-//     c.lut_dtype = faiss.CUDA_R_16F
-//
-// works as expected. Values match cudaDataType_t in <library_types.h>.
-typedef int cudaDataType_t;
-%apply int { cudaDataType_t };
-%constant int CUDA_R_32F = 0;
-%constant int CUDA_R_64F = 1;
-%constant int CUDA_R_16F = 2;
-%constant int CUDA_R_8I  = 3;
-%constant int CUDA_R_8U  = 8;
-// Dataset factories return move-only descriptors by value. Python owns the
-// returned descriptor; the Dataset itself determines ownership of its storage.
-%{
-// SWIG < 4.1 has a copy-only SwigValueWrapper. Dataset is move-only.
-#if SWIG_VERSION < 0x040100
-template <>
-class SwigValueWrapper<faiss::gpu::Dataset> {
-    std::unique_ptr<faiss::gpu::Dataset> value_;
-
-public:
-    SwigValueWrapper& operator=(faiss::gpu::Dataset&& value) {
-        value_.reset(new faiss::gpu::Dataset(std::move(value)));
-        return *this;
-    }
-    operator faiss::gpu::Dataset&&() const {
-        return std::move(*value_);
-    }
-};
-#endif
-%}
-%ignore faiss::gpu::Dataset::Dataset;
-%ignore faiss::gpu::Dataset::operator=;
-%feature("valuewrapper") faiss::gpu::Dataset;
-%typemap(out) faiss::gpu::Dataset {
-    $result = SWIG_NewPointerObj(
-        new faiss::gpu::Dataset(std::move($1)),
-        $descriptor(faiss::gpu::Dataset *), SWIG_POINTER_OWN);
-}
-%include  <faiss/gpu/Dataset.h>
-%include  <faiss/gpu/GpuIndexCagra.h>
-%include  <faiss/gpu/GpuIndexBinaryCagra.h>
-#endif
-%include  <faiss/gpu/GpuIndexFlat.h>
-%include  <faiss/gpu/GpuIndexIVF.h>
-%include  <faiss/gpu/GpuIndexIVFPQ.h>
-%include  <faiss/gpu/GpuIndexIVFFlat.h>
-%include  <faiss/gpu/GpuIndexIVFScalarQuantizer.h>
-%include  <faiss/gpu/GpuIndexBinaryFlat.h>
-%include  <faiss/gpu/GpuDistance.h>
-%include  <faiss/gpu/GpuIcmEncoder.h>
-
-#endif
 
 
 
@@ -916,12 +694,6 @@ public:
 %define DOWNCAST2(subclass, longname)
     if (dynamic_cast<faiss::subclass *> ($1)) {
       $result = SWIG_NewPointerObj($1,SWIGTYPE_p_faiss__ ## longname,$owner);
-    } else
-%enddef
-
-%define DOWNCAST_GPU(subclass)
-    if (dynamic_cast<faiss::gpu::subclass *> ($1)) {
-      $result = SWIG_NewPointerObj($1,SWIGTYPE_p_faiss__gpu__ ## subclass,$owner);
     } else
 %enddef
 
@@ -1026,15 +798,6 @@ public:
     DOWNCAST ( IndexSVSIVFLVQ )
     DOWNCAST ( IndexSVSIVF )
 #endif // FAISS_ENABLE_SVS
-#ifdef GPU_WRAPPER
-#ifdef FAISS_ENABLE_CUVS
-    DOWNCAST_GPU ( GpuIndexCagra )
-#endif
-    DOWNCAST_GPU ( GpuIndexIVFPQ )
-    DOWNCAST_GPU ( GpuIndexIVFFlat )
-    DOWNCAST_GPU ( GpuIndexIVFScalarQuantizer )
-    DOWNCAST_GPU ( GpuIndexFlat )
-#endif
     // default for non-recognized classes
     DOWNCAST ( Index )
     if ($1 == NULL)
@@ -1059,12 +822,6 @@ public:
     DOWNCAST ( IndexBinaryHNSW )
     DOWNCAST ( IndexBinaryHash )
     DOWNCAST ( IndexBinaryMultiHash )
-#ifdef GPU_WRAPPER
-#ifdef FAISS_ENABLE_CUVS
-    DOWNCAST_GPU ( GpuIndexBinaryCagra )
-#endif
-    DOWNCAST_GPU ( GpuIndexBinaryFlat )
-#endif
     // default for non-recognized classes
     DOWNCAST ( IndexBinary )
     if ($1 == NULL)
@@ -1176,18 +933,6 @@ faiss::Quantizer * downcast_Quantizer (faiss::Quantizer *aq)
 %include  <faiss/MatrixStats.h>
 
 
-#ifdef GPU_WRAPPER
-
-%include  <faiss/gpu/GpuAutoTune.h>
-
-%newobject index_gpu_to_cpu;
-%newobject index_cpu_to_gpu;
-%newobject index_binary_cpu_to_gpu;
-%newobject index_cpu_to_gpu_multiple;
-
-%include  <faiss/gpu/GpuCloner.h>
-
-#endif
 
 
 

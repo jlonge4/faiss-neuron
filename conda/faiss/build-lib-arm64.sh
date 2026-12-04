@@ -13,13 +13,12 @@ cmake -B _build \
       -DFAISS_ENABLE_C_API=ON \
       -DBUILD_TESTING=OFF \
       -DFAISS_OPT_LEVEL=sve \
-      -DFAISS_ENABLE_GPU=OFF \
       -DFAISS_ENABLE_PYTHON=OFF \
       -DCMAKE_INSTALL_LIBDIR=lib \
       -DCMAKE_BUILD_TYPE=Release .
 
 if [ "$(uname -s)" = "Darwin" ]; then
-  make -C _build -j"$(nproc)" faiss faiss_sve faiss_c faiss_c_sve faiss_metal metal_shaders
+  make -C _build -j"$(nproc)" faiss faiss_sve faiss_c faiss_c_sve
 else
   make -C _build -j"$(nproc)" faiss faiss_sve faiss_c faiss_c_sve
 fi

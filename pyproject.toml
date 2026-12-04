@@ -57,7 +57,6 @@ wheel.exclude = ["include/**", "share/**", "lib/**", "lib64/**", "bin/**"]
 
 [tool.scikit-build.cmake.define]
 FAISS_OPT_LEVEL = "dd"
-FAISS_ENABLE_GPU = "OFF"
 FAISS_ENABLE_PYTHON = "ON"
 FAISS_ENABLE_MKL = "OFF"
 FAISS_ENABLE_C_API = "OFF"

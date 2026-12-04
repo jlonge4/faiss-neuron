@@ -11,7 +11,6 @@ set -e
 cmake -B _build_python_${PY_VER} \
       -Dfaiss_ROOT=_libfaiss_stage/ \
       -DFAISS_OPT_LEVEL=avx512 \
-      -DFAISS_ENABLE_GPU=OFF \
       -DOpenMP_CXX_FLAGS=-fopenmp=libiomp5 \
       -DOpenMP_CXX_LIB_NAMES=libiomp5 \
       -DOpenMP_libiomp5_LIBRARY=$PREFIX/lib/libiomp5.dylib \

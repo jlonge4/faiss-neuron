@@ -92,8 +92,6 @@ outputs:
       commands:
         - test -f $PREFIX/lib/libfaiss$SHLIB_EXT       # [not win]
         - test -f $PREFIX/lib/libfaiss_avx2$SHLIB_EXT  # [x86_64 and not win]
-        - test -f $PREFIX/lib/libfaiss_metal.a         # [osx and arm64]
-        - test -f $PREFIX/lib/MetalDistance.metallib   # [osx and arm64]
         - conda inspect linkages -p $PREFIX $PKG_NAME  # [not win]
         - conda inspect objects -p $PREFIX $PKG_NAME   # [osx]
         - python -c "import ctypes; lib = ctypes.CDLL('libopenblas.so.0'); assert lib.openblas_get_parallel() == 2"  # [linux and not x86_64]
@@ -173,7 +171,7 @@ outputs:
         - python_abi =3.12
         {% endif %}
       commands:
-        - FAISS_METALLIB_PATH="$PREFIX/lib" python -X faulthandler -m pytest tests/ --ignore=tests/external_module_test.py -q -k 'not test_update_codebooks_with_double and not (TestProductLocalSearchQuantizer and test_lut) and not test_compute_GT_gpu and not test_compute_GT_ip_gpu'  # [arm64]
+        - python -X faulthandler -m pytest tests/ --ignore=tests/external_module_test.py -q -k 'not test_update_codebooks_with_double and not (TestProductLocalSearchQuantizer and test_lut) and not test_compute_GT_gpu and not test_compute_GT_ip_gpu'  # [arm64]
         - python -X faulthandler -m unittest discover -v -s tests/ -p "test_*"  # [not arm64]
         - python -X faulthandler -m unittest discover -v -s tests/ -p "torch_*"  # [not aarch64]
         - sh test_cpu_dispatch.sh  # [linux64]

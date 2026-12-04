@@ -492,10 +492,6 @@ class Kmeans:
        dimension of the vectors to cluster
     k : int
        number of clusters
-    gpu: bool or int, optional
-       False: don't use GPU
-       True: use all GPUs
-       number: use this many GPUs
     progressive_dim_steps:
         use a progressive dimension clustering (with that number of steps)
 
@@ -535,21 +531,15 @@ class Kmeans:
         """
         self.d = d
         self.reset(k)
-        self.gpu = False
         if "progressive_dim_steps" in kwargs:
             self.cp = ProgressiveDimClusteringParameters()
         else:
             self.cp = ClusteringParameters()
         for k, v in kwargs.items():
-            if k == "gpu":
-                if v == True or v == -1:
-                    v = get_num_gpus()
-                self.gpu = v
-            else:
-                # if this raises an exception, it means that
-                # it is a non-existent field
-                getattr(self.cp, k)
-                setattr(self.cp, k, v)
+            # if this raises an exception, it means that
+            # it is a non-existent field
+            getattr(self.cp, k)
+            setattr(self.cp, k, v)
         self.set_index()
 
     def set_index(self):
@@ -559,20 +549,9 @@ class Kmeans:
                 self.index = IndexFlatIP(d)
             else:
                 self.index = IndexFlatL2(d)
-            if self.gpu:
-                self.index = faiss.index_cpu_to_all_gpus(
-                    self.index, ngpu=self.gpu
-                )
         else:
             self.index = IndexFlatL2(d)
-            if self.gpu:
-                self.index = faiss.index_cpu_to_all_gpus(
-                    self.index, ngpu=self.gpu
-                )
-                fac = GpuProgressiveDimIndexFactory(ngpu=self.gpu)
-            else:
-                fac = ProgressiveDimIndexFactory()
-            self.fac = fac
+            self.fac = ProgressiveDimIndexFactory()
 
     def reset(self, k=None):
         """prepare k-means object to perform a new clustering, possibly
@@ -665,13 +644,12 @@ class SuperKmeans(Kmeans):
     centroids enable inner-product clustering). Fields not present on it
     (e.g. `int_centroids`, `nredo`, `frozen_centroids`,
     `init_method`, `update_index`, `early_stop_threshold`,
-    `progressive_dim_steps`, `gpu`) raise `AttributeError`.
+    `progressive_dim_steps`) raise `AttributeError`.
     """
 
     def __init__(self, d, k, **kwargs):
         self.d = d
         self.reset(k)
-        self.gpu = False
         self.cp = SuperKMeansParameters()
         for key, v in kwargs.items():
             getattr(self.cp, key)

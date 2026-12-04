@@ -12,12 +12,6 @@ target_link_libraries(2-IVFFlat PRIVATE faiss)
 add_executable(3-IVFPQ EXCLUDE_FROM_ALL 3-IVFPQ.cpp)
 target_link_libraries(3-IVFPQ PRIVATE faiss)
 
-add_executable(4-GPU EXCLUDE_FROM_ALL 4-GPU.cpp)
-target_link_libraries(4-GPU PRIVATE faiss)
-
-add_executable(5-Multiple-GPUs EXCLUDE_FROM_ALL 5-Multiple-GPUs.cpp)
-target_link_libraries(5-Multiple-GPUs PRIVATE faiss)
-
 add_executable(6-HNSW EXCLUDE_FROM_ALL 6-HNSW.cpp)
 target_link_libraries(6-HNSW PRIVATE faiss)
 

@@ -15,7 +15,6 @@ cmake -B _build ^
       -G "Visual Studio 17 2022" ^
       -DBUILD_SHARED_LIBS=ON ^
       -DBUILD_TESTING=OFF ^
-      -DFAISS_ENABLE_GPU=OFF ^
       -DFAISS_ENABLE_PYTHON=OFF ^
       -DBLA_VENDOR=Intel10_64_dyn ^
       .

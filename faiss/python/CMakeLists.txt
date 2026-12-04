@@ -48,26 +48,6 @@ macro(configure_swigfaiss source)
       SWIG_FLAGS -DFAISS_ENABLE_DD
     )
   endif()
-  if(FAISS_ENABLE_GPU)
-    set_source_files_properties(${source} PROPERTIES
-      COMPILE_DEFINITIONS GPU_WRAPPER
-    )
-    if (FAISS_ENABLE_ROCM)
-      set_property(SOURCE ${source} APPEND PROPERTY
-        COMPILE_DEFINITIONS FAISS_ENABLE_ROCM
-      )
-    endif()
-    if (FAISS_ENABLE_CUVS)
-      set_property(SOURCE ${source} APPEND PROPERTY
-        COMPILE_DEFINITIONS FAISS_ENABLE_CUVS
-      )
-    endif()
-  endif()
-  if(FAISS_ENABLE_METAL)
-    set_property(SOURCE ${source} APPEND PROPERTY
-      COMPILE_DEFINITIONS FAISS_ENABLE_METAL
-    )
-  endif()
 endmacro()
 
 # CMake's SWIG wrappers only allow tweaking certain settings at source level, so
@@ -100,20 +80,6 @@ if(TARGET faiss)
       "${faiss_SOURCE_DIR}/faiss/${h}")
     list(APPEND SWIG_MODULE_faiss_example_external_module_EXTRA_DEPS
       "${faiss_SOURCE_DIR}/faiss/${h}")
-  endforeach()
-  foreach(h ${FAISS_GPU_HEADERS})
-    list(APPEND SWIG_MODULE_swigfaiss_EXTRA_DEPS
-      "${faiss_SOURCE_DIR}/faiss/gpu/${h}")
-    list(APPEND SWIG_MODULE_swigfaiss_avx2_EXTRA_DEPS
-      "${faiss_SOURCE_DIR}/faiss/gpu/${h}")
-    list(APPEND SWIG_MODULE_swigfaiss_avx512_EXTRA_DEPS
-      "${faiss_SOURCE_DIR}/faiss/gpu/${h}")
-    list(APPEND SWIG_MODULE_swigfaiss_avx512_spr_EXTRA_DEPS
-      "${faiss_SOURCE_DIR}/faiss/gpu/${h}")
-    list(APPEND SWIG_MODULE_swigfaiss_sve_EXTRA_DEPS
-      "${faiss_SOURCE_DIR}/faiss/gpu/${h}")
-    list(APPEND SWIG_MODULE_faiss_example_external_module_EXTRA_DEPS
-      "${faiss_SOURCE_DIR}/faiss/gpu/${h}")
   endforeach()
 else()
   find_package(faiss REQUIRED)
@@ -235,36 +201,6 @@ endif()
 if(FAISS_OPT_LEVEL STREQUAL "dd")
   # Add compile definition for the generated C++ wrapper
   target_compile_definitions(swigfaiss PRIVATE FAISS_ENABLE_DD)
-endif()
-
-if(FAISS_ENABLE_GPU)
-  if(FAISS_ENABLE_ROCM)
-    target_link_libraries(swigfaiss PRIVATE hip::host)
-    target_link_libraries(swigfaiss_avx2 PRIVATE hip::host)
-    target_link_libraries(swigfaiss_avx512 PRIVATE hip::host)
-    target_link_libraries(swigfaiss_avx512_spr PRIVATE hip::host)
-    target_link_libraries(faiss_example_external_module PRIVATE hip::host)
-  else()
-    find_package(CUDAToolkit REQUIRED)
-    if(FAISS_ENABLE_CUVS AND NOT TARGET cuvs::cuvs)
-      find_package(cuvs REQUIRED)
-    endif()
-    target_link_libraries(swigfaiss PRIVATE CUDA::cudart $<$<BOOL:${FAISS_ENABLE_CUVS}>:cuvs::cuvs>)
-    target_link_libraries(swigfaiss_avx2 PRIVATE CUDA::cudart $<$<BOOL:${FAISS_ENABLE_CUVS}>:cuvs::cuvs>)
-    target_link_libraries(swigfaiss_avx512 PRIVATE CUDA::cudart $<$<BOOL:${FAISS_ENABLE_CUVS}>:cuvs::cuvs>)
-    target_link_libraries(swigfaiss_avx512_spr PRIVATE CUDA::cudart $<$<BOOL:${FAISS_ENABLE_CUVS}>:cuvs::cuvs>)
-    target_link_libraries(swigfaiss_sve PRIVATE CUDA::cudart $<$<BOOL:${FAISS_ENABLE_CUVS}>:cuvs::cuvs>)
-  endif()
-endif()
-
-if(FAISS_ENABLE_METAL)
-  target_link_libraries(swigfaiss PRIVATE
-    faiss_metal
-    "-framework Metal"
-    "-framework MetalKit"
-    "-framework MetalPerformanceShaders"
-    "-framework Foundation"
-  )
 endif()
 
 find_package(OpenMP REQUIRED)
@@ -389,7 +325,6 @@ configure_file(setup.py setup.py COPYONLY)
 configure_file(__init__.py __init__.py COPYONLY)
 configure_file(loader.py loader.py COPYONLY)
 configure_file(class_wrappers.py class_wrappers.py COPYONLY)
-configure_file(gpu_wrappers.py gpu_wrappers.py COPYONLY)
 configure_file(extra_wrappers.py extra_wrappers.py COPYONLY)
 configure_file(array_conversions.py array_conversions.py COPYONLY)
 configure_file(__init__.pyi __init__.pyi COPYONLY)
@@ -464,7 +399,6 @@ install(FILES
   "${CMAKE_CURRENT_SOURCE_DIR}/loader.py"
   "${CMAKE_CURRENT_SOURCE_DIR}/class_wrappers.py"
   "${CMAKE_CURRENT_SOURCE_DIR}/extra_wrappers.py"
-  "${CMAKE_CURRENT_SOURCE_DIR}/gpu_wrappers.py"
   "${CMAKE_CURRENT_SOURCE_DIR}/array_conversions.py"
   DESTINATION faiss
 )
@@ -472,49 +406,6 @@ install(FILES
 # Install type stubs if present
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/__init__.pyi")
   install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/__init__.pyi" DESTINATION faiss)
-endif()
-
-# GPU build marker: only present in faiss-gpu wheels. Used by __init__.py to
-# decide whether to preload CUDA shared libs from nvidia-*-cu12 pip packages.
-# Gating on this marker (instead of importability of `nvidia.cuda_runtime`)
-# prevents false positives in faiss-cpu environments where PyTorch or cupy
-# have transitively pulled in the nvidia-* packages.
-if(FAISS_ENABLE_GPU)
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/_gpu_build.py"
-    "# Auto-generated when FAISS_ENABLE_GPU=ON.\n"
-    "IS_GPU_BUILD = True\n")
-  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/_gpu_build.py" DESTINATION faiss)
-endif()
-
-if(FAISS_ENABLE_METAL)
-  find_file(FAISS_METALLIB_FILE MetalDistance.metallib
-    HINTS "${faiss_ROOT}/lib" "${CMAKE_INSTALL_PREFIX}/lib"
-          "${CMAKE_BINARY_DIR}/faiss/gpu_metal"
-    NO_DEFAULT_PATH
-  )
-  if(FAISS_METALLIB_FILE)
-    install(FILES "${FAISS_METALLIB_FILE}" DESTINATION faiss)
-  elseif(TARGET faiss_metal)
-    # In-tree build: the metallib is compiled by the metal_shaders custom
-    # target and does not exist at configure time. Install from the known
-    # build output path — it will be present at install time.
-    install(FILES "${CMAKE_BINARY_DIR}/faiss/gpu_metal/MetalDistance.metallib"
-      DESTINATION faiss)
-  else()
-    message(WARNING
-      "FAISS_ENABLE_METAL is ON but MetalDistance.metallib was not found. "
-      "The Python package will not include GPU Metal support at runtime.")
-  endif()
-endif()
-
-# cuVS build marker: only present in faiss-gpu-cuvs wheels. Used by __init__.py
-# to additionally preload libcuvs / libraft / librmm / librapids_logger from the
-# libcuvs-cu12 pip package, on top of the base CUDA preload gated by _gpu_build.
-if(FAISS_ENABLE_CUVS)
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/_cuvs_build.py"
-    "# Auto-generated when FAISS_ENABLE_CUVS=ON.\n"
-    "IS_CUVS_BUILD = True\n")
-  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/_cuvs_build.py" DESTINATION faiss)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/py.typed")
