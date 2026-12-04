@@ -1,90 +1,92 @@
-# faiss-neuron
+# Faiss
 
-A minimal, FAISS-compatible port of exact vector search to AWS Trainium, written in NKI.
+Faiss is a library for efficient similarity search and clustering of dense vectors. It contains algorithms that search in sets of vectors of any size, up to ones that possibly do not fit in RAM. It also contains supporting code for evaluation and parameter tuning. Faiss is written in C++ with complete wrappers for Python/numpy. Some of the most useful algorithms are implemented on the GPU. It is developed primarily at Meta's [Fundamental AI Research](https://ai.facebook.com/) group.
 
-```python
-import faiss_neuron as fn
+## News
 
-index = fn.IndexFlatIP(768)          # or fn.IndexFlatL2(768)
-index.add(xb)                        # float32 numpy [n, d]
-D, I = index.search(xq, k=10)        # float32 [nq, k], int64 [nq, k]  (same as faiss)
+See [CHANGELOG.md](CHANGELOG.md) for detailed information about latest features.
 
-# drop-in from an existing faiss index
-index = fn.index_cpu_to_neuron(faiss_cpu_index)
+## Introduction
+
+Faiss contains several methods for similarity search. It assumes that the instances are represented as vectors and are identified by an integer, and that the vectors can be compared with L2 (Euclidean) distances or dot products. Vectors that are similar to a query vector are those that have the lowest L2 distance or the highest dot product with the query vector. It also supports cosine similarity, since this is a dot product on normalized vectors.
+
+Some of the methods, like those based on binary vectors and compact quantization codes, solely use a compressed representation of the vectors and do not require to keep the original vectors. This generally comes at the cost of a less precise search but these methods can scale to billions of vectors in main memory on a single server. Other methods, like HNSW and NSG add an indexing structure on top of the raw vectors to make searching more efficient.
+
+The GPU implementation can accept input from either CPU or GPU memory. On a server with GPUs, the GPU indexes can be used a drop-in replacement for the CPU indexes (e.g., replace `IndexFlatL2` with `GpuIndexFlatL2`) and copies to/from GPU memory are handled automatically. Results will be faster however if both input and output remain resident on the GPU. Both single and multi-GPU usage is supported.
+
+## Installing
+
+Faiss comes with precompiled libraries for Anaconda in Python, see [faiss-cpu](https://anaconda.org/pytorch/faiss-cpu), [faiss-gpu](https://anaconda.org/pytorch/faiss-gpu) and [faiss-gpu-cuvs](https://anaconda.org/pytorch/faiss-gpu-cuvs). The library is mostly implemented in C++, the only dependency is a [BLAS](https://en.wikipedia.org/wiki/Basic_Linear_Algebra_Subprograms) implementation. Optional GPU support is provided via CUDA or AMD ROCm, and the Python interface is also optional. The backend GPU implementations of NVIDIA [cuVS](https://github.com/rapidsai/cuvs) can also be enabled optionally. It compiles with cmake. See [INSTALL.md](INSTALL.md) for details.
+
+## How Faiss works
+
+Faiss is built around an index type that stores a set of vectors, and provides a function to search in them with L2 and/or dot product vector comparison. Some index types are simple baselines, such as exact search. Most of the available indexing structures correspond to various trade-offs with respect to
+
+- search time
+- search quality
+- memory used per index vector
+- training time
+- adding time
+- need for external data for unsupervised training
+
+The optional GPU implementation provides what is likely (as of March 2017) the fastest exact and approximate (compressed-domain) nearest neighbor search implementation for high-dimensional vectors, fastest Lloyd's k-means, and fastest small k-selection algorithm known. [The implementation is detailed here](https://arxiv.org/abs/1702.08734).
+
+## Full documentation of Faiss
+
+The following are entry points for documentation:
+
+- the full documentation can be found on the [wiki page](https://github.com/facebookresearch/faiss/wiki), including a [tutorial](https://github.com/facebookresearch/faiss/wiki/Getting-started), a [FAQ](https://github.com/facebookresearch/faiss/wiki/FAQ) and a [troubleshooting section](https://github.com/facebookresearch/faiss/wiki/Troubleshooting)
+- the [doxygen documentation](https://faiss.ai/) gives per-class information extracted from code comments
+- to reproduce results from our research papers, [Polysemous codes](https://arxiv.org/abs/1609.01882) and [Billion-scale similarity search with GPUs](https://arxiv.org/abs/1702.08734), refer to the [benchmarks README](benchs/README.md). For [
+Link and code: Fast indexing with graphs and compact regression codes](https://arxiv.org/abs/1804.09996), see the [link_and_code README](benchs/link_and_code)
+
+## Authors
+
+The main authors of Faiss are:
+- [Hervé Jégou](https://github.com/jegou) initiated the Faiss project and wrote its first implementation
+- [Matthijs Douze](https://github.com/mdouze) implemented most of the CPU Faiss
+- [Jeff Johnson](https://github.com/wickedfoo) implemented all of the GPU Faiss
+- [Lucas Hosseini](https://github.com/beauby) implemented the binary indexes and the build system
+- [Chengqi Deng](https://github.com/KinglittleQ) implemented NSG, NNdescent and much of the additive quantization code.
+- [Alexandr Guzhva](https://github.com/alexanderguzhva) many optimizations: SIMD, memory allocation and layout, fast decoding kernels for vector codecs, etc.
+- [Gergely Szilvasy](https://github.com/algoriddle) build system, benchmarking framework.
+
+## Reference
+
+References to cite when you use Faiss in a research paper:
+```
+@article{douze2024faiss,
+      title={The Faiss library},
+      author={Matthijs Douze and Alexandr Guzhva and Chengqi Deng and Jeff Johnson and Gergely Szilvasy and Pierre-Emmanuel Mazaré and Maria Lomeli and Lucas Hosseini and Hervé Jégou},
+      year={2024},
+      eprint={2401.08281},
+      archivePrefix={arXiv},
+      primaryClass={cs.LG}
+}
+```
+For the GPU version of Faiss, please cite:
+```
+@article{johnson2019billion,
+  title={Billion-scale similarity search with {GPUs}},
+  author={Johnson, Jeff and Douze, Matthijs and J{\'e}gou, Herv{\'e}},
+  journal={IEEE Transactions on Big Data},
+  volume={7},
+  number={3},
+  pages={535--547},
+  year={2019},
+  publisher={IEEE}
+}
 ```
 
-## Status
+## Join the Faiss community
 
-| Piece | State |
-|---|---|
-| `IndexFlatIP`, `IndexFlatL2` (add / search / reset / reconstruct) | done |
-| `index_cpu_to_neuron`, `index_neuron_to_cpu` for `faiss.IndexFlat*` | done |
-| Algorithm vs. exact search and faiss-cpu (NumPy emulation of the kernel) | passing, CI |
-| NKI kernel in the `nki.simulate` CPU simulator (nki 0.8.0, trn2 target) | passing, CI |
-| NKI kernel on trn2 hardware | **not yet run** |
+For public discussion of Faiss or for questions, visit https://github.com/facebookresearch/faiss/discussions.
 
-The simulator executes kernels as Python and does not fully validate hardware constraints, so a
-passing simulator run does not guarantee the kernel compiles with `neuronx-cc`.
+We monitor the [issues page](https://github.com/facebookresearch/faiss/issues) of the repository.
+You can report bugs, ask questions, etc.
 
-## How it works
+## Legal
 
-`flash_topk_kernel` (`src/faiss_neuron/kernels.py`) fuses scoring and selection so the
-`[nq, N]` score matrix never touches HBM:
+Faiss is MIT-licensed, refer to the [LICENSE file](https://github.com/facebookresearch/faiss/blob/main/LICENSE) in the top level directory.
 
-1. Queries (`[d, Q]`, transposed) are loaded into SBUF once.
-2. The database is stored transposed (`[d, N]`) so every DMA row is long and contiguous.
-   It is streamed in chunks of `chunk_w` vectors, and each chunk is reused by every query tile.
-3. TensorE computes `scores[128 queries, 512]` per PSUM bank, accumulating over `d`.
-4. VectorE runs `k8/8` rounds of `max8` + `nc_match_replace8` per chunk, giving the top
-   `k8` scores and their positions for 128 queries in parallel.
-5. Per-chunk candidates are merged into the final top-k on the host.
-
-**Metrics with one matmul.** Each stored vector carries two extra bias rows and each query
-a pair of ones:
-
-| | query | vector | score |
-|---|---|---|---|
-| IP | `[q, 1, 1]` | `[x, 0, 0]` | `q·x` |
-| L2 | `[2q, 1, 1]` | `[x, hi, lo]`, `hi+lo = -‖x‖²` | `2q·x - ‖x‖²` → `D = ‖q‖² - score` |
-| unused capacity | | `[0, -1e30, 0]` | never selected |
-
-The hi/lo split keeps `‖x‖²` accurate under bf16 storage. Capacity grows in fixed
-blocks and query batches are padded to bucketed sizes, so the kernel compiles for a
-handful of shapes.
-
-**Why `max8` and not `nisa.topk`.** `nisa.topk` solves one problem per 16-partition group at
-~4n GpSimd cycles. Here each query is a partition row, so `max8` serves 128 queries per
-instruction at ~`chunk_w` VectorE cycles per pass. That is ~1/32 cycle per score for
-k ≤ 16, in line with TensorE throughput at d ≈ 768.
-
-## Backends
-
-`backend=` on any index:
-
-- `neuron`: `nki.execute` on a NeuronCore (picked automatically when `/dev/neuron0` exists)
-- `simulate`: `nki.simulate` (CPU simulator; needs only the `nki` package, no Trainium)
-- `emulate`: a pure NumPy mirror of the kernel (no Neuron dependencies; used by CI)
-
-## Install
-
-```bash
-pip install -e ".[test]"
-# for simulate / neuron backends:
-pip install nki --extra-index-url https://pip.repos.neuron.amazonaws.com
-pytest -q
-python benchmarks/bench_flat.py --backend neuron --nb 1000000 --nq 1024 --d 768
-```
-
-## Roadmap
-
-1. Compile with `neuronx-cc` and run on trn2. Profile it.
-2. Perf: double-buffer DB chunks, batch candidate spills across chunks, and run the PSUM→SBUF
-   copy on ScalarE so VectorE only does selection.
-3. Shard the database across NeuronCores (local top-k → all-gather → merge), like `IndexShards`.
-4. On-device final merge so search is a single kernel launch.
-5. fp8 storage (`double_row` matmul) with bf16 rescoring of an oversampled candidate set.
-6. `IndexIVFFlat`: centroid assignment with the same kernel, plus list scans grouped by probe.
-7. `IndexRefine`-style hybrid: faiss-cpu IVF-PQ or HNSW candidates, exact rerank on Trainium.
-
-Not planned: PQ/ADC and HNSW on device. They are lookup-table gathers and pointer chasing,
-which don't map onto TensorE.
+Copyright © Meta Platforms, Inc.
