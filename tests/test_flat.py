@@ -1,4 +1,5 @@
 import importlib.util
+import os
 
 import ml_dtypes
 import numpy as np
@@ -111,7 +112,29 @@ def test_against_faiss_cpu(faiss_cls):
     assert back.ntotal == cpu.ntotal
 
 
-@pytest.mark.skipif(not HAVE_NKI, reason="nki not installed")
+REQUIRE_NKI = os.environ.get("FAISS_NEURON_REQUIRE_NKI") == "1"
+
+
+@pytest.mark.skipif(not HAVE_NKI and not REQUIRE_NKI, reason="nki not installed")
+@pytest.mark.parametrize("d,Q,N,k8,cw", [
+    (128, 8, 1024, 8, 512),      # smallest: one K tile, two chunks
+    (200, 130, 2600, 16, 1024),  # ragged d, two query tiles, ragged last chunk
+])
+def test_nki_kernel_simulator(d, Q, N, k8, cw):
+    import nki
+    from faiss_neuron.kernels import flash_topk_kernel
+    rng = np.random.default_rng(5)
+    q_t = rng.standard_normal((d, Q)).astype(ml_dtypes.bfloat16)
+    db_t = rng.standard_normal((d, N)).astype(ml_dtypes.bfloat16)
+    vals, pos = nki.simulate(flash_topk_kernel)(q_t, db_t, k8=k8, chunk_w=cw)
+    S, I, _ = merge_candidates(np.asarray(vals), np.asarray(pos), k8, k8, cw)
+    s = q_t.astype(np.float32).T @ db_t.astype(np.float32)
+    I_ref = np.argsort(-s, axis=1, kind="stable")[:, :k8]
+    assert recall(I, I_ref) > 0.99
+    np.testing.assert_allclose(S, np.take_along_axis(s, I_ref, axis=1), rtol=1e-3, atol=1e-2)
+
+
+@pytest.mark.skipif(not HAVE_NKI and not REQUIRE_NKI, reason="nki not installed")
 def test_nki_simulator():
     xb, xq = data(4, 9000, 32, 256, normalize=True)
     index = fn.IndexFlatIP(256, backend="simulate", dtype="bfloat16", chunk_w=4096, block=4096)
