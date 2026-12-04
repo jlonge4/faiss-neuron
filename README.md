@@ -19,13 +19,14 @@ All other Faiss indexes run on the CPU as usual.
 
 ## Performance
 
-trn2.3xlarge, one NeuronCore, 1M vectors, d=768, k=10, bf16 storage
-(`benchs/bench_neuron_flat.py`). The CPU baseline is `IndexFlatIP` on the same host's 12 vCPUs.
+trn2.3xlarge, one logical NeuronCore (LNC=2, two physical cores), 1M vectors, d=768, k=10,
+bf16 storage (`benchs/bench_neuron_flat.py`). The CPU baseline is `IndexFlatIP` on the same
+host's 12 vCPUs.
 
 | queries per batch | Neuron | CPU | recall@10 vs CPU |
 |---|---|---|---|
-| 128 | 15,589 QPS (8.2 ms) | 33 QPS | 0.994 |
-| 1024 | 18,968 QPS (54.0 ms) | 112 QPS | 0.994 |
+| 128 | 26,524 QPS (4.8 ms) | 32 QPS | 0.994 |
+| 1024 | 42,280 QPS (24.2 ms) | 112 QPS | 0.994 |
 
 Times include copying queries in and results out. L2 runs at the same speed.
 
@@ -44,7 +45,9 @@ With bf16, results differ only where neighbors are within bf16 precision of each
 
 - `add()` stores the vectors in segments of 262,144 and copies each segment to device memory
   once. `search()` sends only the queries.
-- One NKI kernel (`faiss/python/neuron_kernels.py`) runs per segment. The TensorEngine computes
+- One NKI kernel (`faiss/python/neuron_kernels.py`) runs per segment. Under LNC=2 it runs on
+  both physical cores, each scanning half of the segment. Database chunks and score tiles are
+  double buffered, so loading, scoring and selection overlap. The TensorEngine computes
   query-vector scores in PSUM. The VectorEngine keeps the top k per query with `max8` and
   `nc_match_replace8`, first per 4096-vector chunk and then across the segment. Scores never
   leave the chip; each segment returns k results per query, and the host merges segments.
@@ -59,7 +62,7 @@ With bf16, results differ only where neighbors are within bf16 precision of each
 
 | field | default | meaning |
 |---|---|---|
-| `device` | 0 | NeuronCore index |
+| `device` | 0 | logical NeuronCore index |
 | `storage_dtype` | `"bfloat16"` | `"bfloat16"` or `"float32"` |
 | `segment` | 262144 | vectors per kernel call. Larger means fewer calls per search, longer compiles and fewer queries per call (SBUF limit). On trn2, 262,144 was fastest at 128 queries and tied at 1024, compared with 65,536, 131,072 and 524,288. |
 | `chunk_w` | 4096 | vectors per selection step, multiple of 512. Halved automatically when it does not fit in SBUF (fp32 at d=768 uses 2048). |
@@ -79,7 +82,7 @@ The default, `auto`, picks the first one available.
 - Exact search only (`IndexFlatL2`, `IndexFlatIP`).
 - Neuron indexes are Python objects. To nest one in `IndexIDMap` or `IndexShards`, or to save
   it, convert it with `index_neuron_to_cpu` first.
-- One index uses one NeuronCore.
+- One index uses one logical NeuronCore.
 
 ## Build and test
 

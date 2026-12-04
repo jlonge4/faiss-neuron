@@ -86,6 +86,20 @@ def _to_torch(a):
     return torch.from_numpy(np.ascontiguousarray(a))
 
 
+def _join_programs(vals, ids, q_t, segment, k8):
+    """Kernel output [P*Q, k8] -> [Q, P*k8] with segment-wide ids.
+
+    The kernel runs as P programs (one per physical core, P=2 under LNC=2);
+    program p scans columns p*S/P .. (p+1)*S/P and writes rows p*Q .. p*Q+Q-1.
+    """
+    Q, S = q_t.shape[1], segment.host.shape[1]
+    n_prog = vals.shape[0] // Q
+    vals = vals.reshape(n_prog, Q, k8)
+    ids = ids.astype(np.int64).reshape(n_prog, Q, k8)
+    ids = ids + (np.arange(n_prog) * (S // n_prog))[:, None, None]
+    return np.hstack(list(vals)), np.hstack(list(ids))
+
+
 class StandardNeuronResources:
     """Resources object for Neuron indexes (analog of StandardGpuResources).
 
@@ -104,10 +118,9 @@ class StandardNeuronResources:
             raise ValueError(
                 f"unknown Neuron backend {backend!r} "
                 "(use auto, neuron, simulate or emulate)")
-        if backend != "emulate":
-            # The kernel is written for one NeuronCore per logical core.
-            os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "1")
         self.backend = backend
+        # Kernel programs per launch: one per physical core of the logical core.
+        self.lnc = 1 if backend == "emulate" else int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "1"))
         self._simulated = None
 
     def getBackend(self):
@@ -120,7 +133,7 @@ class StandardNeuronResources:
         segment.dirty = False
 
     def _flash_topk(self, q_t, segment, k8, chunk_w, device):
-        """Top k8 of one segment: (scores [Q, k8] float32, ids [Q, k8] uint32)."""
+        """Top candidates of one segment: (scores [Q, P*k8] float32, ids [Q, P*k8])."""
         if self.backend == "emulate":
             from faiss.neuron_emulate import flash_topk_emulated
             return flash_topk_emulated(q_t, segment.host, k8=k8, chunk_w=chunk_w)
@@ -130,13 +143,13 @@ class StandardNeuronResources:
                 from faiss.neuron_kernels import flash_topk_kernel
                 self._simulated = nki.simulate(flash_topk_kernel)
             vals, ids = self._simulated(q_t, segment.host, k8=k8, chunk_w=chunk_w)
-            return np.asarray(vals), np.asarray(ids)
+            return _join_programs(np.asarray(vals), np.asarray(ids), q_t, segment, k8)
         if segment.dirty:
             self._to_device(segment, device)
         from faiss.neuron_kernels import flash_topk_kernel
         vals, ids = flash_topk_kernel(
             _to_torch(q_t).to(segment.dev.device), segment.dev, k8=k8, chunk_w=chunk_w)
-        return vals.cpu().numpy(), ids.cpu().numpy()
+        return _join_programs(vals.cpu().numpy(), ids.cpu().numpy(), q_t, segment, k8)
 
 
 class NeuronIndexConfig:
@@ -287,8 +300,9 @@ class NeuronIndexFlat:
         """(chunk_w, max queries per call) that fit in SBUF.
 
         chunk_w starts at config.chunk_w and is halved until 128 queries fit
-        (fp32 storage at large d needs this); then the query batch grows in
-        steps of 128 up to _MAX_QUERY_BATCH.
+        (fp32 storage at large d needs this) and the segment's chunks split
+        evenly over the kernel's programs; then the query batch grows in steps
+        of 128 up to _MAX_QUERY_BATCH.
         """
         from faiss.neuron_kernels import sbuf_bytes_per_partition
         itemsize = self._dtype.itemsize
@@ -296,11 +310,15 @@ class NeuronIndexFlat:
 
         def fits(q, cw):
             return sbuf_bytes_per_partition(
-                self.d + 2, q, seg, k8, cw, itemsize) <= _SBUF_FMAX_BYTES
+                self.d + 2, q, seg, k8, cw, itemsize, self._res.lnc) <= _SBUF_FMAX_BYTES
 
+        n_prog = self._res.lnc
         chunk_w = self._config.chunk_w
-        while not fits(128, chunk_w) and chunk_w // 2 >= max(512, k8):
+        while ((not fits(128, chunk_w) or (seg // chunk_w) % n_prog)
+               and chunk_w // 2 >= max(512, k8)):
             chunk_w //= 2
+        if (seg // chunk_w) % n_prog:
+            raise RuntimeError(f"segment={seg} cannot be split over {n_prog} NeuronCores")
         if not fits(128, chunk_w):
             raise RuntimeError(
                 f"d={self.d} with storage_dtype={self._config.storage_dtype}, "
