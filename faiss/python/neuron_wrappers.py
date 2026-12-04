@@ -146,7 +146,7 @@ class NeuronIndexConfig:
         self.device = 0
         self.storage_dtype = "bfloat16"   # or "float32"
         self.chunk_w = 4096               # vectors per selection chunk, multiple of 512
-        self.segment = 131072             # vectors per kernel call, multiple of chunk_w
+        self.segment = 262144             # vectors per kernel call, multiple of chunk_w
 
 
 class NeuronIndexFlatConfig(NeuronIndexConfig):
@@ -180,10 +180,10 @@ def _query_buckets(q_max):
     """Padded query batch sizes the kernel is compiled for."""
     buckets = [16, 128]
     b = 256
-    while b <= q_max:
+    while b < q_max:
         buckets.append(b)
         b *= 2
-    return [x for x in buckets if x <= q_max] or [q_max]
+    return sorted({x for x in buckets if x < q_max} | {q_max})
 
 
 class NeuronIndexFlat:

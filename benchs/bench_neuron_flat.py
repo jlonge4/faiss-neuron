@@ -27,6 +27,8 @@ def main():
     p.add_argument("--storage", choices=["bfloat16", "float32"], default="bfloat16")
     p.add_argument("--backend", default="auto")
     p.add_argument("--iters", type=int, default=5)
+    p.add_argument("--segment", type=int, default=None, help="vectors per kernel call")
+    p.add_argument("--no-cpu", action="store_true", help="skip the CPU baseline")
     args = p.parse_args()
 
     rs = np.random.RandomState(0)
@@ -40,6 +42,8 @@ def main():
     res = faiss.StandardNeuronResources(args.backend)
     config = faiss.NeuronIndexFlatConfig()
     config.storage_dtype = args.storage
+    if args.segment:
+        config.segment = args.segment
     index = faiss.NeuronIndexFlat(res, args.d, metric, config)
     index.add(xb)
     print(f"backend={res.getBackend()} nb={args.nb} nq={args.nq} d={args.d} "
@@ -52,8 +56,13 @@ def main():
             D, I = index.search(xq, args.k)
         return (time.perf_counter() - t0) / args.iters, I
 
+    t0 = time.perf_counter()
+    index.search(xq, args.k)
+    print(f"first search (includes compile): {time.perf_counter() - t0:.1f} s")
     t, I = timed(index)
     print(f"Neuron: {args.nq / t:10.0f} QPS ({t * 1e3:.1f} ms/batch)")
+    if args.no_cpu:
+        return
 
     cpu = faiss.IndexFlat(args.d, metric)
     cpu.add(xb)
