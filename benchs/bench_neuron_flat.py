@@ -45,19 +45,21 @@ def main():
     print(f"backend={res.getBackend()} nb={args.nb} nq={args.nq} d={args.d} "
           f"k={args.k} storage={args.storage}")
 
-    index.search(xq, args.k)  # compile / warm up
-    t0 = time.perf_counter()
-    for _ in range(args.iters):
-        D, I = index.search(xq, args.k)
-    t = (time.perf_counter() - t0) / args.iters
+    def timed(index):
+        index.search(xq, args.k)  # warm up (and compile, on first use)
+        t0 = time.perf_counter()
+        for _ in range(args.iters):
+            D, I = index.search(xq, args.k)
+        return (time.perf_counter() - t0) / args.iters, I
+
+    t, I = timed(index)
     print(f"Neuron: {args.nq / t:10.0f} QPS ({t * 1e3:.1f} ms/batch)")
 
     cpu = faiss.IndexFlat(args.d, metric)
     cpu.add(xb)
-    t0 = time.perf_counter()
-    Dref, Iref = cpu.search(xq, args.k)
-    t = time.perf_counter() - t0
-    print(f"CPU:    {args.nq / t:10.0f} QPS ({t * 1e3:.1f} ms/batch)")
+    t, Iref = timed(cpu)
+    print(f"CPU:    {args.nq / t:10.0f} QPS ({t * 1e3:.1f} ms/batch, "
+          f"{faiss.omp_get_max_threads()} threads)")
     rec = np.mean([len(set(a) & set(b)) / args.k for a, b in zip(I, Iref)])
     print(f"recall@{args.k} vs CPU: {rec:.4f}")
 

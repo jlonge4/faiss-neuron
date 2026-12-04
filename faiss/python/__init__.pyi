@@ -4611,7 +4611,7 @@ class NeuronIndexConfig:
     device: int
     storage_dtype: str
     chunk_w: int
-    block: int
+    segment: int
     def __init__(self) -> None: ...
 
 class NeuronIndexFlatConfig(NeuronIndexConfig): ...

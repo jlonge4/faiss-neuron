@@ -18,23 +18,19 @@ mirrors the GPU one:
     cpu_index = faiss.index_neuron_to_cpu(index)
     D, I = faiss.knn_neuron(res, xq, xb, k)
 
-Search runs flash_topk_kernel (neuron_kernels.py): a fused NKI kernel that scores
-database chunks on the TensorEngine and selects per-chunk top-k on the VectorEngine,
-so the [nq, nb] distance matrix never leaves the NeuronCore. Candidates are merged on
-the host.
-
-Backends (StandardNeuronResources(backend=...)):
-  "neuron"   nki.execute on a NeuronCore (default when /dev/neuron0 exists)
-  "simulate" nki.simulate, the NKI CPU simulator (default when only nki is installed)
-  "emulate"  NumPy mirror of the kernel (default when nki is not installed)
-
-Storage: each database vector carries two extra bias rows and each query a pair of
-ones, so one inner product gives
+Storage. The database is a list of fixed-size segments, each stored transposed
+as [d + 2, segment]. The two extra rows carry -|x|^2 (L2) or 0 (IP) as a bf16
+hi/lo pair, and -1e30 in unused slots; queries carry a matching pair of ones,
+so one inner product gives
     IP:  q.x
     L2:  2 q.x - |x|^2        (D = |q|^2 - score)
-    pad: -1e30                 (unused capacity, never selected)
-The bias is stored as a hi/lo pair so |x|^2 survives bf16. Capacity grows in fixed
-blocks and query batches are bucketed, so the kernel compiles for few shapes.
+    pad: -1e30                 (never selected)
+On the "neuron" backend every segment is a torch tensor on the Neuron
+device (torch-neuronx), copied there once; a search only uploads the queries.
+
+Search. flash_topk_kernel (neuron_kernels.py) runs once per segment and
+returns the segment's top k8 per query. The host merges segments.
+torch-neuronx compiles the kernel once per shape and caches it.
 """
 
 import os
@@ -50,6 +46,12 @@ from faiss.loader import *
 _PAD_BIAS = -1.0e30
 _INVALID_SCORE = -1.0e29
 _FLT_MAX = float(np.finfo(np.float32).max)
+
+# Per-partition SBUF bytes the kernel may use (nl.tile_size.sbuf_fmax_bytes on
+# trn2). The kernel checks the real value at compile time; this copy lets the
+# host size query batches without compiling.
+_SBUF_FMAX_BYTES = 212984
+_MAX_QUERY_BATCH = 1024
 
 
 def _div_ceil(n, d):
@@ -76,6 +78,14 @@ def get_num_neurons():
         return 0
 
 
+def _to_torch(a):
+    """numpy (float32 or ml_dtypes.bfloat16) -> torch tensor with the same bytes."""
+    import torch
+    if a.dtype.itemsize == 2:
+        return torch.from_numpy(np.ascontiguousarray(a).view(np.uint16)).view(torch.bfloat16)
+    return torch.from_numpy(np.ascontiguousarray(a))
+
+
 class StandardNeuronResources:
     """Resources object for Neuron indexes (analog of StandardGpuResources).
 
@@ -94,28 +104,39 @@ class StandardNeuronResources:
             raise ValueError(
                 f"unknown Neuron backend {backend!r} "
                 "(use auto, neuron, simulate or emulate)")
+        if backend != "emulate":
+            # The kernel is written for one NeuronCore per logical core.
+            os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "1")
         self.backend = backend
-        self._runner = None
+        self._simulated = None
 
     def getBackend(self):
         return self.backend
 
-    def _run_flash_topk(self, q_t, db_t, k8, chunk_w):
-        if self._runner is None:
-            if self.backend == "emulate":
-                from faiss.neuron_emulate import flash_topk_emulated
-                self._runner = flash_topk_emulated
-            else:
+    def _to_device(self, segment, device):
+        """Copy a host segment to Neuron device memory (torch-neuronx)."""
+        import torch_neuronx  # noqa: F401  (registers the "neuron" device)
+        segment.dev = _to_torch(segment.host).to(f"neuron:{device}")
+        segment.dirty = False
+
+    def _flash_topk(self, q_t, segment, k8, chunk_w, device):
+        """Top k8 of one segment: (scores [Q, k8] float32, ids [Q, k8] uint32)."""
+        if self.backend == "emulate":
+            from faiss.neuron_emulate import flash_topk_emulated
+            return flash_topk_emulated(q_t, segment.host, k8=k8, chunk_w=chunk_w)
+        if self.backend == "simulate":
+            if self._simulated is None:
                 import nki
                 from faiss.neuron_kernels import flash_topk_kernel
-                if self.backend == "simulate":
-                    sim = nki.simulate(flash_topk_kernel)
-                    self._runner = lambda q, db, **kw: sim(q, db, **kw)
-                else:
-                    self._runner = lambda q, db, **kw: nki.execute(
-                        flash_topk_kernel, q, db, **kw)
-        vals, pos = self._runner(q_t, db_t, k8=k8, chunk_w=chunk_w)
-        return np.asarray(vals), np.asarray(pos)
+                self._simulated = nki.simulate(flash_topk_kernel)
+            vals, ids = self._simulated(q_t, segment.host, k8=k8, chunk_w=chunk_w)
+            return np.asarray(vals), np.asarray(ids)
+        if segment.dirty:
+            self._to_device(segment, device)
+        from faiss.neuron_kernels import flash_topk_kernel
+        vals, ids = flash_topk_kernel(
+            _to_torch(q_t).to(segment.dev.device), segment.dev, k8=k8, chunk_w=chunk_w)
+        return vals.cpu().numpy(), ids.cpu().numpy()
 
 
 class NeuronIndexConfig:
@@ -124,8 +145,8 @@ class NeuronIndexConfig:
     def __init__(self):
         self.device = 0
         self.storage_dtype = "bfloat16"   # or "float32"
-        self.chunk_w = 4096               # kernel selection chunk, multiple of 512
-        self.block = 65536                # capacity growth step, multiple of chunk_w
+        self.chunk_w = 4096               # vectors per selection chunk, multiple of 512
+        self.segment = 131072             # vectors per kernel call, multiple of chunk_w
 
 
 class NeuronIndexFlatConfig(NeuronIndexConfig):
@@ -145,27 +166,24 @@ class NeuronClonerOptions:
 ###########################################
 
 
-def _bucket(n):
-    """Pad query batches to 1, 2, 4, ..., 128, then multiples of 128."""
-    if n <= 128:
-        return 1 << max(0, (n - 1).bit_length())
-    return _div_ceil(n, 128) * 128
+class _Segment:
+    """One fixed-size slice of the database: host copy plus optional device copy."""
+
+    def __init__(self, d, size, dtype):
+        self.host = np.zeros((d + 2, size), dtype=dtype)
+        self.host[d, :] = _PAD_BIAS
+        self.dev = None
+        self.dirty = True
 
 
-def _merge_candidates(vals, pos, k, k8, chunk_w):
-    """Final top-k over per-chunk candidates -> (scores, ids, valid)."""
-    nq, M = vals.shape
-    gid = pos.astype(np.int64) + (np.arange(M, dtype=np.int64) // k8) * chunk_w
-    kk = min(k, M)
-    top = np.argpartition(-vals, kk - 1, axis=1)[:, :kk]
-    top_v = np.take_along_axis(vals, top, axis=1)
-    order = np.argsort(-top_v, axis=1, kind="stable")
-    S = np.take_along_axis(top_v, order, axis=1)
-    I = np.take_along_axis(np.take_along_axis(gid, top, axis=1), order, axis=1)
-    if kk < k:
-        S = np.pad(S, ((0, 0), (0, k - kk)), constant_values=_PAD_BIAS)
-        I = np.pad(I, ((0, 0), (0, k - kk)), constant_values=-1)
-    return S, I, S > _INVALID_SCORE
+def _query_buckets(q_max):
+    """Padded query batch sizes the kernel is compiled for."""
+    buckets = [16, 128]
+    b = 256
+    while b <= q_max:
+        buckets.append(b)
+        b *= 2
+    return [x for x in buckets if x <= q_max] or [q_max]
 
 
 class NeuronIndexFlat:
@@ -182,13 +200,13 @@ class NeuronIndexFlat:
             config = NeuronIndexFlatConfig()
         if config.chunk_w % 512 != 0 or not 512 <= config.chunk_w <= 16384:
             raise ValueError("chunk_w must be a multiple of 512 in [512, 16384]")
-        if config.block % config.chunk_w != 0:
-            raise ValueError("block must be a multiple of chunk_w")
+        if config.segment % config.chunk_w != 0:
+            raise ValueError("segment must be a multiple of chunk_w")
         if config.storage_dtype == "bfloat16":
             import ml_dtypes
-            self._dtype = ml_dtypes.bfloat16
+            self._dtype = np.dtype(ml_dtypes.bfloat16)
         elif config.storage_dtype == "float32":
-            self._dtype = np.float32
+            self._dtype = np.dtype(np.float32)
         else:
             raise ValueError("storage_dtype must be 'bfloat16' or 'float32'")
         self._res = res
@@ -230,29 +248,67 @@ class NeuronIndexFlat:
 
     def reset(self):
         self.ntotal = 0
-        self._xb_t = self._empty(0)
+        self._segments = []
 
     def add(self, x):
         x = np.ascontiguousarray(x, dtype="float32")
         n, d = x.shape
         assert d == self.d
-        n0 = self.ntotal
-        self._reserve(n0 + n)
+        seg_size = self._config.segment
+        stored = x.astype(self._dtype)
         if self.metric_type == METRIC_L2:
-            bias = -np.einsum("ij,ij->i", x, x)
+            # Norm of the stored (rounded) vector, so D matches reconstruct().
+            xs = stored.astype("float32")
+            bias = -np.einsum("ij,ij->i", xs, xs)
         else:
             bias = np.zeros(n, dtype="float32")
         hi = bias.astype(self._dtype)
         lo = (bias - hi.astype("float32")).astype(self._dtype)
-        self._xb_t[:d, n0:n0 + n] = x.T.astype(self._dtype)
-        self._xb_t[d, n0:n0 + n] = hi
-        self._xb_t[d + 1, n0:n0 + n] = lo
-        self.ntotal = n0 + n
+        i = 0
+        while i < n:
+            pos = self.ntotal % seg_size
+            if pos == 0:
+                self._segments.append(_Segment(d, seg_size, self._dtype))
+            seg = self._segments[-1]
+            m = min(n - i, seg_size - pos)
+            seg.host[:d, pos:pos + m] = stored[i:i + m].T
+            seg.host[d, pos:pos + m] = hi[i:i + m]
+            seg.host[d + 1, pos:pos + m] = lo[i:i + m]
+            seg.dirty = True
+            self.ntotal += m
+            i += m
 
     def add_with_ids(self, x, ids):
         raise RuntimeError(
             "add_with_ids not implemented for this type of index; "
             "wrap it with an id map on the CPU side")
+
+    def _max_query_batch(self, k8):
+        itemsize = self._dtype.itemsize
+        from faiss.neuron_kernels import sbuf_bytes_per_partition
+        q = _MAX_QUERY_BATCH
+        while q > 128 and sbuf_bytes_per_partition(
+                self.d + 2, q, self._config.segment, k8, self._config.chunk_w,
+                itemsize) > _SBUF_FMAX_BYTES:
+            q -= 128
+        return q
+
+    def _search_batch(self, x, k, k8, bucket):
+        """Search up to `bucket` queries; returns (scores, ids, valid)."""
+        n, d = x.shape
+        seg_size = self._config.segment
+        alpha = 2.0 if self.metric_type == METRIC_L2 else 1.0
+        q = np.zeros((bucket, d + 2), dtype="float32")
+        q[:n, :d] = alpha * x
+        q[:, d:] = 1.0
+        q_t = np.ascontiguousarray(q.T.astype(self._dtype))
+        vals, ids = [], []
+        for s, seg in enumerate(self._segments):
+            v, i = self._res._flash_topk(
+                q_t, seg, k8, self._config.chunk_w, self._config.device)
+            vals.append(np.asarray(v, dtype="float32")[:n])
+            ids.append(np.asarray(i).astype("int64")[:n] + s * seg_size)
+        return _merge_candidates(np.hstack(vals), np.hstack(ids), k)
 
     def search(self, x, k, *, params=None, D=None, I=None):
         if params is not None:
@@ -264,23 +320,24 @@ class NeuronIndexFlat:
         missing = _FLT_MAX if self.metric_type == METRIC_L2 else -_FLT_MAX
         Dout = np.full((n, k), missing, dtype="float32")
         Iout = np.full((n, k), -1, dtype="int64")
+        k8 = _div_ceil(k, 8) * 8
+        if k8 > self._config.chunk_w:
+            raise RuntimeError(f"k={k} is larger than chunk_w={self._config.chunk_w}")
         if self.ntotal > 0 and n > 0:
-            k8 = _div_ceil(k, 8) * 8
-            alpha = 2.0 if self.metric_type == METRIC_L2 else 1.0
-            q = np.zeros((_bucket(n), d + 2), dtype="float32")
-            q[:n, :d] = alpha * x
-            q[:, d:] = 1.0
-            q_t = np.ascontiguousarray(q.T.astype(self._dtype))
-            vals, pos = self._res._run_flash_topk(
-                q_t, self._xb_t, k8, self._config.chunk_w)
-            S, Ires, valid = _merge_candidates(
-                vals[:n].astype("float32"), pos[:n], k, k8, self._config.chunk_w)
-            if self.metric_type == METRIC_L2:
-                Dres = np.maximum(np.einsum("ij,ij->i", x, x)[:, None] - S, 0)
-            else:
-                Dres = S
-            Dout[valid] = Dres[valid]
-            Iout[valid] = Ires[valid]
+            q_max = self._max_query_batch(k8)
+            buckets = _query_buckets(q_max)
+            for i0 in range(0, n, q_max):
+                xb = x[i0:i0 + q_max]
+                bucket = next(b for b in buckets if b >= len(xb))
+                S, Ires, valid = self._search_batch(xb, k, k8, bucket)
+                if self.metric_type == METRIC_L2:
+                    # |q|^2 of the rounded query that the kernel used.
+                    qr = xb.astype(self._dtype).astype("float32")
+                    Dres = np.maximum(np.einsum("ij,ij->i", qr, qr)[:, None] - S, 0)
+                else:
+                    Dres = S
+                Dout[i0:i0 + len(xb)][valid] = Dres[valid]
+                Iout[i0:i0 + len(xb)][valid] = Ires[valid]
         if D is None:
             D = Dout
         else:
@@ -303,8 +360,15 @@ class NeuronIndexFlat:
         if ni == -1:
             ni = self.ntotal - n0
         assert 0 <= n0 and n0 + ni <= self.ntotal
-        return np.ascontiguousarray(
-            self._xb_t[:self.d, n0:n0 + ni].astype("float32").T)
+        seg_size = self._config.segment
+        out = np.empty((ni, self.d), dtype="float32")
+        i = 0
+        while i < ni:
+            s, pos = divmod(n0 + i, seg_size)
+            m = min(ni - i, seg_size - pos)
+            out[i:i + m] = self._segments[s].host[:self.d, pos:pos + m].T
+            i += m
+        return out
 
     def copyFrom(self, index):
         index = downcast_index(index)
@@ -325,21 +389,20 @@ class NeuronIndexFlat:
         if self.ntotal > 0:
             index.add(self.reconstruct_n(0, self.ntotal))
 
-    # -- storage ----------------------------------------------------------
 
-    def _empty(self, cap):
-        x = np.zeros((self.d + 2, cap), dtype=self._dtype)
-        x[self.d, :] = _PAD_BIAS
-        return x
-
-    def _reserve(self, n):
-        cap = self._xb_t.shape[1]
-        if n <= cap:
-            return
-        block = self._config.block
-        new = self._empty(_div_ceil(n, block) * block)
-        new[:, :cap] = self._xb_t
-        self._xb_t = new
+def _merge_candidates(vals, ids, k):
+    """Top k of per-segment candidates -> (scores, ids, valid)."""
+    nq, M = vals.shape
+    kk = min(k, M)
+    top = np.argpartition(-vals, kk - 1, axis=1)[:, :kk]
+    top_v = np.take_along_axis(vals, top, axis=1)
+    order = np.argsort(-top_v, axis=1, kind="stable")
+    S = np.take_along_axis(top_v, order, axis=1)
+    I = np.take_along_axis(np.take_along_axis(ids, top, axis=1), order, axis=1)
+    if kk < k:
+        S = np.pad(S, ((0, 0), (0, k - kk)), constant_values=_PAD_BIAS)
+        I = np.pad(I, ((0, 0), (0, k - kk)), constant_values=-1)
+    return S, I, S > _INVALID_SCORE
 
 
 class NeuronIndexFlatL2(NeuronIndexFlat):

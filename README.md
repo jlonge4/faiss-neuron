@@ -1,10 +1,8 @@
 # Faiss for AWS Neuron
 
-This repository is [Faiss](https://github.com/facebookresearch/faiss) with the GPU
-backends (CUDA, ROCm, cuVS, Metal) removed and an AWS Neuron (Trainium / Inferentia)
-backend added. Everything else is upstream Faiss, unchanged; `UPSTREAM` records the
-upstream commit it was copied from. The upstream README follows below. Ignore its GPU
-sections, which do not apply here.
+This is [Faiss](https://github.com/facebookresearch/faiss) with the GPU backends removed
+and an exact-search backend for AWS Trainium and Inferentia added. The C++ library is the
+upstream CPU build from the commit recorded in `UPSTREAM`.
 
 ```python
 import faiss
@@ -19,116 +17,85 @@ cpu_index = faiss.index_neuron_to_cpu(index)
 D, I = faiss.knn_neuron(res, xq, xb, k)
 ```
 
-The Neuron API follows the GPU one it replaces (`StandardGpuResources` → `StandardNeuronResources`,
-`GpuIndexFlatL2` → `NeuronIndexFlatL2`, `index_cpu_to_gpu` → `index_cpu_to_neuron`, `knn_gpu` → `knn_neuron`).
+The names follow the GPU API they replace: `StandardGpuResources` → `StandardNeuronResources`,
+`GpuIndexFlatL2` → `NeuronIndexFlatL2`, `index_cpu_to_gpu` → `index_cpu_to_neuron`,
+`knn_gpu` → `knn_neuron`.
 
-### How it works
+## How it works
 
-The backend is Python plus an NKI kernel, in `faiss/python/neuron_wrappers.py`,
-`neuron_kernels.py` and `neuron_emulate.py`. The C++ library is the upstream CPU build.
+The backend is Python plus one NKI kernel: `faiss/python/neuron_wrappers.py`,
+`neuron_kernels.py` and `neuron_emulate.py`.
 
-- `flash_topk_kernel` fuses scoring and selection. The TensorEngine scores a database chunk
-  against 128 queries in PSUM. The VectorEngine runs `max8` + `nc_match_replace8` rounds to keep
-  the chunk's top-k, so the `[nq, nb]` distance matrix never touches HBM. The host merges
-  the per-chunk candidates.
-- L2 and IP use the same kernel: each stored vector carries a bias row pair
-  (`0` for IP, `-‖x‖²` split hi/lo for L2) and each query a matching pair of ones.
-- The database is stored transposed (`[d, N]`) in bf16 (default) or fp32. Capacity grows in fixed
-  blocks and query batches are bucketed, so the kernel compiles for few shapes.
+- The database is split into segments of 131,072 vectors, stored transposed (`[d, n]`) in
+  bf16 (default) or fp32. Each segment is copied to device memory once and stays there. A
+  search uploads only the queries.
+- `flash_topk_kernel` runs once per segment. TensorE scores a 4096-vector chunk against up to
+  128 queries in PSUM. VectorE keeps each chunk's top k with `max8` + `nc_match_replace8`,
+  then reduces all chunks of the segment to the top k. The score matrix never reaches HBM.
+  The host merges the per-segment results.
+- L2 and IP use the same kernel. Each stored vector carries two extra rows (`-‖x‖²` as a bf16
+  hi/lo pair for L2, `0` for IP, `-1e30` for unused slots) and each query a matching pair
+  of ones.
+- On a NeuronCore the segments are torch tensors on the `neuron` device (torch-neuronx), and
+  the kernel is called with them directly. torch-neuronx compiles it once per shape and caches
+  it. Query batches are padded to 16, 128, 256, 512 or 1024 to keep the shape count small.
 
-### Backends
+## Backends
 
 | backend | runs on | needs |
 |---|---|---|
-| `neuron` | NeuronCore via `nki.execute` | Trainium/Inferentia instance, `nki` |
-| `simulate` | NKI CPU simulator via `nki.simulate` | `nki` |
+| `neuron` | a NeuronCore (`config.device`) | Trainium/Inferentia host, `nki`, `torch-neuronx` |
+| `simulate` | NKI CPU simulator (`nki.simulate`) | `nki` |
 | `emulate` | NumPy mirror of the kernel | nothing extra |
 
 `auto` picks `neuron` when `/dev/neuron0` exists, `simulate` when only `nki` is installed,
-otherwise `emulate`.
+and `emulate` otherwise.
 
-### Status
+## Performance
 
-| | |
-|---|---|
-| `NeuronIndexFlat{,L2,IP}`, cloners, `knn_neuron` | done |
-| Kernel in `nki.simulate` (nki 0.8, trn2 target) | passing in CI |
-| Kernel compiled with `neuronx-cc` and run on trn2 | not yet |
-| Sharding across NeuronCores, IVF-Flat, on-device merge | planned |
+`benchs/bench_neuron_flat.py` on a trn2.3xlarge, one NeuronCore, bf16 storage, 1M vectors,
+d=768, k=10. The CPU baseline is the `faiss-cpu` wheel on the same host's 12 vCPUs. Times
+include copying queries in and results out, and the host merge.
 
-Neuron indexes are Python objects, not C++ `faiss::Index` subclasses, so they can't be nested
-inside C++ meta-indexes (`IndexIDMap`, `IndexShards`, `IndexRefine`). This is the same limit
-the GPU indexes had for serialization: convert to CPU with `index_neuron_to_cpu` first.
+| queries | metric | Neuron | CPU `IndexFlat` | recall@10 vs CPU |
+|---|---|---|---|---|
+| 128 | IP | 12,806 QPS (10.0 ms) | 33 QPS | 0.994 |
+| 128 | L2 | 12,887 QPS (9.9 ms) | 33 QPS | 0.992 |
+| 1024 | IP | 18,609 QPS (55.0 ms) | 112 QPS | 0.994 |
+| 1024 | L2 | 18,386 QPS (55.7 ms) | 105 QPS | 0.993 |
 
-### Build
+Recall below 1 comes from bf16 rounding; with `storage_dtype = "float32"` the results match
+`IndexFlat` exactly. The first search of a new shape compiles the kernel (about 10 s).
+
+## Limitations
+
+- Only flat (exact) indexes, L2 and inner product.
+- Neuron indexes are Python objects, not C++ `faiss::Index` subclasses. They cannot be nested
+  in C++ meta-indexes (`IndexIDMap`, `IndexShards`, `IndexRefine`) or serialized directly;
+  convert with `index_neuron_to_cpu` first.
+- One index uses one NeuronCore. Sharding across cores is not implemented yet.
+- bf16 storage reorders near ties; use `config.storage_dtype = "float32"` for exact results.
+
+## Build
 
 ```bash
 cmake -B build -DFAISS_ENABLE_PYTHON=ON -DBUILD_TESTING=OFF .
 make -C build -j swigfaiss
 pip install build/faiss/python
-pip install nki --extra-index-url https://pip.repos.neuron.amazonaws.com   # simulate / neuron backends
-pytest tests/test_neuron.py
+# nki and torch-neuronx come with the Neuron SDK (Neuron DLAMI or Neuron PyTorch containers)
+pytest tests/test_neuron.py                                   # emulated kernel
+FAISS_NEURON_TEST_BACKEND=neuron pytest tests/test_neuron.py  # on a Neuron device
 python benchs/bench_neuron_flat.py --backend neuron --nb 1000000 --nq 1024 --d 768
 ```
 
----
+Build options and the CPU test suite are in [INSTALL.md](INSTALL.md).
 
-# Faiss
+## Upstream Faiss
 
-Faiss is a library for efficient similarity search and clustering of dense vectors. It contains algorithms that search in sets of vectors of any size, up to ones that possibly do not fit in RAM. It also contains supporting code for evaluation and parameter tuning. Faiss is written in C++ with complete wrappers for Python/numpy. Some of the most useful algorithms are implemented on the GPU. It is developed primarily at Meta's [Fundamental AI Research](https://ai.facebook.com/) group.
+Faiss is developed by Meta's [Fundamental AI Research](https://ai.facebook.com/) group. For
+the CPU indexes see the [Faiss wiki](https://github.com/facebookresearch/faiss/wiki) and the
+[API documentation](https://faiss.ai/). To cite Faiss:
 
-## News
-
-See [CHANGELOG.md](CHANGELOG.md) for detailed information about latest features.
-
-## Introduction
-
-Faiss contains several methods for similarity search. It assumes that the instances are represented as vectors and are identified by an integer, and that the vectors can be compared with L2 (Euclidean) distances or dot products. Vectors that are similar to a query vector are those that have the lowest L2 distance or the highest dot product with the query vector. It also supports cosine similarity, since this is a dot product on normalized vectors.
-
-Some of the methods, like those based on binary vectors and compact quantization codes, solely use a compressed representation of the vectors and do not require to keep the original vectors. This generally comes at the cost of a less precise search but these methods can scale to billions of vectors in main memory on a single server. Other methods, like HNSW and NSG add an indexing structure on top of the raw vectors to make searching more efficient.
-
-The GPU implementation can accept input from either CPU or GPU memory. On a server with GPUs, the GPU indexes can be used a drop-in replacement for the CPU indexes (e.g., replace `IndexFlatL2` with `GpuIndexFlatL2`) and copies to/from GPU memory are handled automatically. Results will be faster however if both input and output remain resident on the GPU. Both single and multi-GPU usage is supported.
-
-## Installing
-
-Faiss comes with precompiled libraries for Anaconda in Python, see [faiss-cpu](https://anaconda.org/pytorch/faiss-cpu), [faiss-gpu](https://anaconda.org/pytorch/faiss-gpu) and [faiss-gpu-cuvs](https://anaconda.org/pytorch/faiss-gpu-cuvs). The library is mostly implemented in C++, the only dependency is a [BLAS](https://en.wikipedia.org/wiki/Basic_Linear_Algebra_Subprograms) implementation. Optional GPU support is provided via CUDA or AMD ROCm, and the Python interface is also optional. The backend GPU implementations of NVIDIA [cuVS](https://github.com/rapidsai/cuvs) can also be enabled optionally. It compiles with cmake. See [INSTALL.md](INSTALL.md) for details.
-
-## How Faiss works
-
-Faiss is built around an index type that stores a set of vectors, and provides a function to search in them with L2 and/or dot product vector comparison. Some index types are simple baselines, such as exact search. Most of the available indexing structures correspond to various trade-offs with respect to
-
-- search time
-- search quality
-- memory used per index vector
-- training time
-- adding time
-- need for external data for unsupervised training
-
-The optional GPU implementation provides what is likely (as of March 2017) the fastest exact and approximate (compressed-domain) nearest neighbor search implementation for high-dimensional vectors, fastest Lloyd's k-means, and fastest small k-selection algorithm known. [The implementation is detailed here](https://arxiv.org/abs/1702.08734).
-
-## Full documentation of Faiss
-
-The following are entry points for documentation:
-
-- the full documentation can be found on the [wiki page](https://github.com/facebookresearch/faiss/wiki), including a [tutorial](https://github.com/facebookresearch/faiss/wiki/Getting-started), a [FAQ](https://github.com/facebookresearch/faiss/wiki/FAQ) and a [troubleshooting section](https://github.com/facebookresearch/faiss/wiki/Troubleshooting)
-- the [doxygen documentation](https://faiss.ai/) gives per-class information extracted from code comments
-- to reproduce results from our research papers, [Polysemous codes](https://arxiv.org/abs/1609.01882) and [Billion-scale similarity search with GPUs](https://arxiv.org/abs/1702.08734), refer to the [benchmarks README](benchs/README.md). For [
-Link and code: Fast indexing with graphs and compact regression codes](https://arxiv.org/abs/1804.09996), see the [link_and_code README](benchs/link_and_code)
-
-## Authors
-
-The main authors of Faiss are:
-- [Hervé Jégou](https://github.com/jegou) initiated the Faiss project and wrote its first implementation
-- [Matthijs Douze](https://github.com/mdouze) implemented most of the CPU Faiss
-- [Jeff Johnson](https://github.com/wickedfoo) implemented all of the GPU Faiss
-- [Lucas Hosseini](https://github.com/beauby) implemented the binary indexes and the build system
-- [Chengqi Deng](https://github.com/KinglittleQ) implemented NSG, NNdescent and much of the additive quantization code.
-- [Alexandr Guzhva](https://github.com/alexanderguzhva) many optimizations: SIMD, memory allocation and layout, fast decoding kernels for vector codecs, etc.
-- [Gergely Szilvasy](https://github.com/algoriddle) build system, benchmarking framework.
-
-## Reference
-
-References to cite when you use Faiss in a research paper:
 ```
 @article{douze2024faiss,
       title={The Faiss library},
@@ -139,29 +106,5 @@ References to cite when you use Faiss in a research paper:
       primaryClass={cs.LG}
 }
 ```
-For the GPU version of Faiss, please cite:
-```
-@article{johnson2019billion,
-  title={Billion-scale similarity search with {GPUs}},
-  author={Johnson, Jeff and Douze, Matthijs and J{\'e}gou, Herv{\'e}},
-  journal={IEEE Transactions on Big Data},
-  volume={7},
-  number={3},
-  pages={535--547},
-  year={2019},
-  publisher={IEEE}
-}
-```
 
-## Join the Faiss community
-
-For public discussion of Faiss or for questions, visit https://github.com/facebookresearch/faiss/discussions.
-
-We monitor the [issues page](https://github.com/facebookresearch/faiss/issues) of the repository.
-You can report bugs, ask questions, etc.
-
-## Legal
-
-Faiss is MIT-licensed, refer to the [LICENSE file](https://github.com/facebookresearch/faiss/blob/main/LICENSE) in the top level directory.
-
-Copyright © Meta Platforms, Inc.
+Faiss is MIT-licensed, see [LICENSE](LICENSE). Copyright © Meta Platforms, Inc.
