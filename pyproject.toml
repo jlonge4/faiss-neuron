@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "faiss-neuron"
+version = "0.1.0"
+description = "A minimal FAISS-compatible vector search port for AWS Trainium (NKI)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "ml_dtypes>=0.3"]
+
+[project.optional-dependencies]
+faiss = ["faiss-cpu>=1.8"]
+test = ["pytest>=7", "faiss-cpu>=1.8"]
+# nki comes from the Neuron repo:
+#   pip install nki --extra-index-url https://pip.repos.neuron.amazonaws.com
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
