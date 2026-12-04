@@ -20,10 +20,11 @@ index = fn.index_cpu_to_neuron(faiss_cpu_index)
 | `IndexFlatIP`, `IndexFlatL2` (add / search / reset / reconstruct) | done |
 | `index_cpu_to_neuron`, `index_neuron_to_cpu` for `faiss.IndexFlat*` | done |
 | Algorithm vs. exact search and faiss-cpu (NumPy emulation of the kernel) | passing, CI |
-| NKI kernel in the `nki.simulate` CPU simulator | **not yet run** |
+| NKI kernel in the `nki.simulate` CPU simulator (nki 0.8.0, trn2 target) | passing, CI |
 | NKI kernel on trn2 hardware | **not yet run** |
 
-The kernel was written against the NKI 0.8 API docs. Expect a first round of compile fixes.
+The simulator executes kernels as Python and does not fully validate hardware constraints, so a
+passing simulator run does not guarantee the kernel compiles with `neuronx-cc`.
 
 ## How it works
 
@@ -61,7 +62,7 @@ k ≤ 16, in line with TensorE throughput at d ≈ 768.
 `backend=` on any index:
 
 - `neuron`: `nki.execute` on a NeuronCore (picked automatically when `/dev/neuron0` exists)
-- `simulate`: `nki.simulate` (CPU simulator; needs the `nki` package)
+- `simulate`: `nki.simulate` (CPU simulator; needs only the `nki` package, no Trainium)
 - `emulate`: a pure NumPy mirror of the kernel (no Neuron dependencies; used by CI)
 
 ## Install
@@ -76,7 +77,7 @@ python benchmarks/bench_flat.py --backend neuron --nb 1000000 --nq 1024 --d 768
 
 ## Roadmap
 
-1. Get the kernel through `nki.simulate`, then onto trn2. Profile it.
+1. Compile with `neuronx-cc` and run on trn2. Profile it.
 2. Perf: double-buffer DB chunks, batch candidate spills across chunks, and run the PSUM→SBUF
    copy on ScalarE so VectorE only does selection.
 3. Shard the database across NeuronCores (local top-k → all-gather → merge), like `IndexShards`.
