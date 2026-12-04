@@ -27,8 +27,18 @@ trn2.3xlarge, one NeuronCore, 1M vectors, d=768, k=10, bf16 storage
 | 128 | 15,589 QPS (8.2 ms) | 33 QPS | 0.994 |
 | 1024 | 18,968 QPS (54.0 ms) | 112 QPS | 0.994 |
 
-Times include copying queries in and results out. L2 runs at the same speed. Recall is below
-1 because of bf16 rounding; with `storage_dtype = "float32"` results match `IndexFlat` exactly.
+Times include copying queries in and results out. L2 runs at the same speed.
+
+Accuracy against `IndexFlat`, same data, 1024 queries:
+
+| storage | metric | identical result ids | max relative distance error |
+|---|---|---|---|
+| fp32 | IP | 100% | 4.8e-7 |
+| fp32 | L2 | 99.99% (one exact distance tie) | 5.0e-7 |
+| bf16 | IP | 94.1% (recall@10 0.994) | 2.2e-3 |
+| bf16 | L2 | 93.0% (recall@10 0.993) | 6.5e-4 |
+
+With bf16, results differ only where neighbors are within bf16 precision of each other.
 
 ## How it works
 
@@ -52,7 +62,7 @@ Times include copying queries in and results out. L2 runs at the same speed. Rec
 | `device` | 0 | NeuronCore index |
 | `storage_dtype` | `"bfloat16"` | `"bfloat16"` or `"float32"` |
 | `segment` | 262144 | vectors per kernel call. Larger means fewer calls per search, longer compiles and fewer queries per call (SBUF limit). On trn2, 262,144 was fastest at 128 queries and tied at 1024, compared with 65,536, 131,072 and 524,288. |
-| `chunk_w` | 4096 | vectors per selection step, multiple of 512 |
+| `chunk_w` | 4096 | vectors per selection step, multiple of 512. Halved automatically when it does not fit in SBUF (fp32 at d=768 uses 2048). |
 
 `StandardNeuronResources(backend)` picks where the kernel runs:
 

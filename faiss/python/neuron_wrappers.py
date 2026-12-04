@@ -283,17 +283,34 @@ class NeuronIndexFlat:
             "add_with_ids not implemented for this type of index; "
             "wrap it with an id map on the CPU side")
 
-    def _max_query_batch(self, k8):
-        itemsize = self._dtype.itemsize
-        from faiss.neuron_kernels import sbuf_bytes_per_partition
-        q = _MAX_QUERY_BATCH
-        while q > 128 and sbuf_bytes_per_partition(
-                self.d + 2, q, self._config.segment, k8, self._config.chunk_w,
-                itemsize) > _SBUF_FMAX_BYTES:
-            q -= 128
-        return q
+    def _kernel_shape(self, k8):
+        """(chunk_w, max queries per call) that fit in SBUF.
 
-    def _search_batch(self, x, k, k8, bucket):
+        chunk_w starts at config.chunk_w and is halved until 128 queries fit
+        (fp32 storage at large d needs this); then the query batch grows in
+        steps of 128 up to _MAX_QUERY_BATCH.
+        """
+        from faiss.neuron_kernels import sbuf_bytes_per_partition
+        itemsize = self._dtype.itemsize
+        seg = self._config.segment
+
+        def fits(q, cw):
+            return sbuf_bytes_per_partition(
+                self.d + 2, q, seg, k8, cw, itemsize) <= _SBUF_FMAX_BYTES
+
+        chunk_w = self._config.chunk_w
+        while not fits(128, chunk_w) and chunk_w // 2 >= max(512, k8):
+            chunk_w //= 2
+        if not fits(128, chunk_w):
+            raise RuntimeError(
+                f"d={self.d} with storage_dtype={self._config.storage_dtype}, "
+                f"segment={seg} and k={k8} does not fit in SBUF; use a smaller segment")
+        q = _MAX_QUERY_BATCH
+        while q > 128 and not fits(q, chunk_w):
+            q -= 128
+        return chunk_w, q
+
+    def _search_batch(self, x, k, k8, chunk_w, bucket):
         """Search up to `bucket` queries; returns (scores, ids, valid)."""
         n, d = x.shape
         seg_size = self._config.segment
@@ -304,8 +321,7 @@ class NeuronIndexFlat:
         q_t = np.ascontiguousarray(q.T.astype(self._dtype))
         vals, ids = [], []
         for s, seg in enumerate(self._segments):
-            v, i = self._res._flash_topk(
-                q_t, seg, k8, self._config.chunk_w, self._config.device)
+            v, i = self._res._flash_topk(q_t, seg, k8, chunk_w, self._config.device)
             vals.append(np.asarray(v, dtype="float32")[:n])
             ids.append(np.asarray(i).astype("int64")[:n] + s * seg_size)
         return _merge_candidates(np.hstack(vals), np.hstack(ids), k)
@@ -324,12 +340,12 @@ class NeuronIndexFlat:
         if k8 > self._config.chunk_w:
             raise RuntimeError(f"k={k} is larger than chunk_w={self._config.chunk_w}")
         if self.ntotal > 0 and n > 0:
-            q_max = self._max_query_batch(k8)
+            chunk_w, q_max = self._kernel_shape(k8)
             buckets = _query_buckets(q_max)
             for i0 in range(0, n, q_max):
                 xb = x[i0:i0 + q_max]
                 bucket = next(b for b in buckets if b >= len(xb))
-                S, Ires, valid = self._search_batch(xb, k, k8, bucket)
+                S, Ires, valid = self._search_batch(xb, k, k8, chunk_w, bucket)
                 if self.metric_type == METRIC_L2:
                     # |q|^2 of the rounded query that the kernel used.
                     qr = xb.astype(self._dtype).astype("float32")
