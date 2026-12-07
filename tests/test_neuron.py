@@ -255,8 +255,8 @@ def ivf_config(storage_dtype="float32"):
 
 class TestNeuronIVFFlat(unittest.TestCase):
 
-    def do_exact(self, metric, nprobe=4, k=10, nq=300, d=32):
-        cpu, _xb, xq = make_ivf(metric, d=d)
+    def do_exact(self, metric, nprobe=4, k=10, nq=300, d=32, nlist=16, nb=20000):
+        cpu, _xb, xq = make_ivf(metric, d=d, nlist=nlist, nb=nb)
         xq = xq[:nq]
         res = faiss.StandardNeuronResources(BACKEND)
         index = faiss.NeuronIndexIVFFlat(res, cpu, config=ivf_config())
@@ -284,6 +284,18 @@ class TestNeuronIVFFlat(unittest.TestCase):
 
     # Block storage: d + 2 = 128 is one full tile and no tail rows; d = 130
     # is a full tile plus 4 tail rows; d = 32 (above) is tail rows only.
+    def test_long_lists(self):
+        # Lists of about 5000 vectors: several slots' worth of blocks per list,
+        # and segments whose last blocks are padding.
+        self.do_exact(faiss.METRIC_L2, nprobe=2, nlist=4, nq=150)
+        index_lists = faiss.NeuronIndexIVFFlat(
+            faiss.StandardNeuronResources(BACKEND), make_ivf(faiss.METRIC_L2, nlist=4)[0],
+            config=ivf_config())
+        index_lists.search(np.zeros((1, 32), dtype="float32"), 1)
+        _, _, n_segs, seg_blocks, _ = index_lists._layout  # ty: ignore[missing-attribute] (test reads internals)
+        self.assertGreater(n_segs, 4)
+        self.assertTrue((seg_blocks[:-1] == seg_blocks.max()).any())
+
     def test_d_one_full_tile(self):
         self.do_exact(faiss.METRIC_L2, d=126, nq=150)
 

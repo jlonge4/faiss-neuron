@@ -708,10 +708,10 @@ class NeuronIndexIVFFlatConfig(NeuronIndexConfig):
     def __init__(self):
         NeuronIndexConfig.__init__(self)
         self.quantizer_storage_dtype = "float32"  # coarse centroids
-        self.slots_per_call = 256    # list blocks (x up to 128 queries) per kernel launch
+        self.slots_per_call = 512    # list segments (x up to 128 queries) per kernel launch
 
 
-_IVF_SLOT_BUCKETS = (32,)   # smaller launch size, besides config.slots_per_call
+_IVF_SLOT_BUCKETS = (8, 16, 32, 64, 128, 256)   # launch sizes below config.slots_per_call
 
 
 class NeuronIndexIVFFlat:
@@ -896,71 +896,86 @@ class NeuronIndexIVFFlat:
                          self._res._upload(tail, self._config.device))
         else:
             self._dev = (main, tail)
-        self._layout = (nblk, blk_start, pad_block, col_ids)
+        # Segments: up to n_b consecutive blocks of one list, scanned by one slot.
+        n_b = _ivf_blocks_per_slot(nblk)
+        nseg = (nblk + n_b - 1) // n_b
+        seg_start = np.concatenate([[0], np.cumsum(nseg)[:-1]]).astype("int64")
+        n_segs = int(nseg.sum())
+        seg_list = np.repeat(np.arange(self.nlist), nseg)
+        seg_rank = np.arange(n_segs) - np.repeat(seg_start, nseg)
+        first_blk = blk_start[seg_list] + seg_rank * n_b
+        last_blk = blk_start[seg_list] + nblk[seg_list]
+        seg_blocks = first_blk[:, None] + np.arange(n_b)[None, :]
+        seg_blocks = np.where(seg_blocks < last_blk[:, None], seg_blocks, pad_block)
+        # The extra row is the all-padding segment, for unused slots.
+        seg_blocks = np.vstack([seg_blocks, np.full((1, n_b), pad_block)])
+        self._layout = (nseg, seg_start, n_segs, seg_blocks, col_ids)
         return self._layout
 
     # -- search ---------------------------------------------------------------
 
-    def _plan(self, probes, nblk, blk_start):
-        """(query, block) pairs -> slots of up to 128 queries on one block.
+    def _plan(self, probes, nseg, seg_start, n_segs):
+        """(query, segment) pairs -> slots of up to 128 queries on one segment.
 
-        Returns slot_block [n_slots], slot_q [n_slots * 128] (pad rows = query
-        0), and the pairs in query order: their query, block, slot row, and
-        rank among the query's pairs."""
+        Returns slot_seg [n_slots], slot_q [n_slots * 128] (pad rows = query
+        0), and the pairs in query order: their query, segment, slot row, and
+        rank among the query's pairs, plus the most pairs of any query."""
         nq, nprobe = probes.shape
         qi = np.repeat(np.arange(nq), nprobe)
         li = probes.ravel()
         keep = li >= 0
         qi, li = qi[keep], li[keep]
-        cnt = nblk[li]
+        cnt = nseg[li]
         keep = cnt > 0
         qi, li, cnt = qi[keep], li[keep], cnt[keep]
         tot = int(cnt.sum())
         first = np.repeat(np.cumsum(cnt) - cnt, cnt)
-        blk = np.repeat(blk_start[li], cnt) + (np.arange(tot) - first)
+        seg = np.repeat(seg_start[li], cnt) + (np.arange(tot) - first)
         qi = np.repeat(qi, cnt)   # pairs are in query order
-        # Group the pairs by block for the slots.
-        o = np.argsort(blk, kind="stable")
-        blk_s = blk[o]
+        # Group the pairs by segment for the slots (radix sort on small keys).
+        key = seg.astype("int16" if n_segs < 2 ** 15 else "int32")
+        o = np.argsort(key, kind="stable")
+        seg_s = seg[o]
         new_grp = np.ones(tot, dtype=bool)
-        new_grp[1:] = blk_s[1:] != blk_s[:-1]
+        new_grp[1:] = seg_s[1:] != seg_s[:-1]
         gfirst = np.flatnonzero(new_grp)
         gcnt = np.diff(np.append(gfirst, tot))
-        rank_b = np.arange(tot) - np.repeat(gfirst, gcnt)
+        rank_g = np.arange(tot) - np.repeat(gfirst, gcnt)
         nslot_g = (gcnt + 127) // 128
         slot_base = np.concatenate([[0], np.cumsum(nslot_g)[:-1]]).astype("int64")
-        row_s = (np.repeat(slot_base, gcnt) + rank_b // 128) * 128 + rank_b % 128
+        row_s = (np.repeat(slot_base, gcnt) + rank_g // 128) * 128 + rank_g % 128
         n_slots = int(nslot_g.sum())
-        slot_block = np.repeat(blk_s[gfirst], nslot_g)
+        slot_seg = np.repeat(seg_s[gfirst], nslot_g)
         slot_q = np.zeros(n_slots * 128, dtype="int32")
         slot_q[row_s] = qi[o]
         row = np.empty(tot, dtype="int64")
         row[o] = row_s
         per_q = np.bincount(qi, minlength=nq)
         rank_q = np.arange(tot) - np.repeat(np.cumsum(per_q) - per_q, per_q)
-        return slot_block, slot_q, qi, blk, row, rank_q, int(per_q.max()) if tot else 0
+        return slot_seg, slot_q, qi, seg, row, rank_q, int(per_q.max()) if tot else 0
 
-    def _launch_sizes(self, k8):
-        """(small, large) slots per launch that fit in SBUF."""
+    def _launch_sizes(self, k8, n_b):
+        """(small sizes, large size): slots per launch that fit in SBUF."""
         from faiss.neuron_kernels import ivf_sbuf_bytes_per_partition
         lnc = max(1, self._res.lnc)
 
         def fits(n):
             return ivf_sbuf_bytes_per_partition(
-                self.d + 2, n // lnc, k8, self._dtype.itemsize) <= _SBUF_FMAX_BYTES
+                self.d + 2, n // lnc, k8, self._dtype.itemsize, n_b) <= _SBUF_FMAX_BYTES
         large = self._config.slots_per_call
         while large > 2 * lnc and not fits(large):
             large //= 2
         large -= large % (2 * lnc)
-        small = min(_IVF_SLOT_BUCKETS[0], large)
-        if not fits(large):
+        if large < 2 * lnc or not fits(large):
             raise RuntimeError(f"k={k8} does not fit in SBUF for d={self.d}")
+        small = [b for b in _IVF_SLOT_BUCKETS if b < large and b % (2 * lnc) == 0]
         return small, large
 
     def _search_batch(self, x, k, k8, nprobe, bucket):
-        nblk, blk_start, pad_block, col_ids = self._build()
+        nseg, seg_start, n_segs, seg_blocks, col_ids = self._build()
         n, d = x.shape
         W = self._block
+        n_b = seg_blocks.shape[1]
         assert self._quantizer is not None and self._dev is not None
         probes = self._quantizer.search(x, nprobe)[1]
         alpha = 2.0 if self.metric_type == METRIC_L2 else 1.0
@@ -968,8 +983,8 @@ class NeuronIndexIVFFlat:
         q[:n, :d] = alpha * x
         q[:, d:] = 1.0
         q = np.ascontiguousarray(q.astype(self._dtype))
-        slot_block, slot_q, p_q, p_blk, p_row, p_rank, width = self._plan(
-            probes, nblk, blk_start)
+        slot_seg, slot_q, p_q, p_seg, p_row, p_rank, width = self._plan(
+            probes, nseg, seg_start, n_segs)
         res = self._res
         if res.backend == "neuron":
             q_in = _to_torch(q).to(self._dev[0].device)
@@ -977,26 +992,30 @@ class NeuronIndexIVFFlat:
             q_in = q
         n_full, tail = (d + 2) // 128, (d + 2) % 128
         # Launch in chunks of the large size (or the small one for small plans),
-        # padded with the all-padding block.
-        small, large = self._launch_sizes(k8)
+        # padded with the all-padding segment.
+        small, large = self._launch_sizes(k8, n_b)
         launches = []
-        n_slots = len(slot_block)
+        n_slots = len(slot_seg)
         s0 = 0
         while s0 < n_slots:
             left = n_slots - s0
-            size = small if left <= small else large
+            # The largest size that the remaining slots fill, else the
+            # smallest that holds them: little padding, few launches.
+            sizes = small + [large]
+            size = max((b for b in sizes if b <= left), default=sizes[0])
             m = min(size, left)
-            blks = np.full(size, pad_block, dtype="int64")
-            blks[:m] = slot_block[s0:s0 + m]
-            sb = np.zeros((size, 2), dtype="int32")
-            sb[:, 0] = blks * 128 if n_full else 0
-            sb[:, 1] = blks * tail
+            segs = np.full(size, n_segs, dtype="int64")
+            segs[:m] = slot_seg[s0:s0 + m]
+            blks = seg_blocks[segs]                       # [size, n_b]
+            sb = np.zeros((size, 2 * n_b), dtype="int32")
+            sb[:, 0::2] = blks * 128 if n_full else 0
+            sb[:, 1::2] = blks * tail
             sq = np.zeros((size * 128, 1), dtype="int32")
             sq[:m * 128, 0] = slot_q[s0 * 128:(s0 + m) * 128]
             launches.append(res._ivf_launch(q_in, self._dev, sb, sq, k8))
             s0 += m
         vals = np.empty((n_slots * 128, k8), dtype="float32")
-        cols = np.empty((n_slots * 128, k8), dtype="int32")
+        cols = np.empty((n_slots * 128, k8), dtype="uint32")
         s0 = 0
         for l in launches:
             v, c = res._ivf_finish(l)
@@ -1005,17 +1024,36 @@ class NeuronIndexIVFFlat:
             cols[s0:s0 + m] = c[:m]
             s0 += m
         # Each query's pairs side by side (k per pair is enough), then the top
-        # k. Candidates are block columns; user ids are looked up for the result.
+        # k. The pairs of a query are contiguous, so a position in its row of M
+        # gives the pair (q_first + pos // kk) and the result (pos % kk); the
+        # storage column and user id are looked up for the final k only.
         kk = min(k, k8)
         width = max(width, 1)
-        M = np.full((n, width, kk), _PAD_BIAS, dtype="float32")
-        Mc = np.full((n, width, kk), len(col_ids) - 1, dtype="int64")
+        M = np.full((n * width, kk), _PAD_BIAS, dtype="float32")
         if len(p_q):
-            M[p_q, p_rank] = vals[p_row, :kk]
-            Mc[p_q, p_rank] = p_blk[:, None] * W + cols[p_row, :kk]
-        S, C, valid = _merge_candidates(M.reshape(n, -1), Mc.reshape(n, -1), k)
-        # The last column belongs to the padding block, so its id is -1.
-        return S, col_ids[np.where(C >= 0, C, len(col_ids) - 1)], valid
+            M[p_q * width + p_rank] = vals[p_row, :kk]
+        M = M.reshape(n, width * kk)
+        kt = min(k, M.shape[1])
+        top = np.argpartition(-M, kt - 1, axis=1)[:, :kt]
+        top_v = np.take_along_axis(M, top, axis=1)
+        order = np.argsort(-top_v, axis=1, kind="stable")
+        S = np.take_along_axis(top_v, order, axis=1)
+        pos = np.take_along_axis(top, order, axis=1)
+        q_first = np.searchsorted(p_q, np.arange(n))
+        pair = q_first[:, None] + pos // kk
+        valid = (S > _INVALID_SCORE) & (pos // kk < np.bincount(p_q, minlength=n)[:, None])
+        pair = np.where(valid, pair, 0)
+        if len(p_q):
+            c = cols[p_row[pair], pos % kk].astype("int64")
+            ids = col_ids[seg_blocks[p_seg[pair], c // W] * W + c % W]
+        else:
+            ids = np.full((n, kt), -1, dtype="int64")
+        ids = np.where(valid, ids, -1)
+        if kt < k:
+            S = np.pad(S, ((0, 0), (0, k - kt)), constant_values=_PAD_BIAS)
+            ids = np.pad(ids, ((0, 0), (0, k - kt)), constant_values=-1)
+            valid = np.pad(valid, ((0, 0), (0, k - kt)), constant_values=False)
+        return S, ids, valid
 
     def search(self, x, k, *, params=None, D=None, I=None):
         if params is not None:
@@ -1105,6 +1143,18 @@ class NeuronIndexIVFFlat:
             ids = np.ascontiguousarray(self._ids[sel])
             index.invlists.add_entries(l, len(sel), swig_ptr(ids), swig_ptr(codes))
         index.ntotal = self.ntotal
+
+
+def _ivf_blocks_per_slot(nblk, max_b=4):
+    """Blocks per slot (1..max_b) for these list sizes (in blocks).
+
+    A slot costs a fixed part (query gather and transposes, about the cost of
+    one block) plus one part per block, padding blocks included."""
+    nblk = nblk[nblk > 0]
+    if len(nblk) == 0:
+        return 1
+    cost = [(((nblk + b - 1) // b) * (1 + b)).sum() for b in range(1, max_b + 1)]
+    return int(np.argmin(cost)) + 1
 
 
 def _ivf_partition_major(db_t, W):

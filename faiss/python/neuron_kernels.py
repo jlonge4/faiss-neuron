@@ -220,21 +220,21 @@ def ivf_split(d):
     return d // P_MAX, d % P_MAX
 
 
-def ivf_sbuf_bytes_per_partition(d, n_s, k8, itemsize):
+def ivf_sbuf_bytes_per_partition(d, n_s, k8, itemsize, n_b=1):
     """Upper bound on the per-partition SBUF bytes ivf_scan_kernel allocates for
-    n_s slots per program."""
+    n_s slots per program of n_b blocks each."""
     n_full, tail = ivf_split(d)
     n_k = n_full + (1 if tail else 0)
     W = IVF_BLOCK
     return (
         n_s * 4                       # slot query rows
-        + 2 * n_s * 4                 # slot block rows (one partition)
+        + 2 * n_s * n_b * 4           # slot block rows (one partition)
         + 2 * n_s * k8 * 4            # results of every slot (scores, ids)
         + 2 * d * itemsize            # gathered queries, double buffered
         + 2 * n_k * Q_TILE * itemsize # transposed queries
         + 2 * max(n_full, 1) * W * itemsize  # block, main part
         + 2 * W * itemsize            # block, tail part
-        + 2 * W * 4                   # scores
+        + 2 * n_b * W * 4             # scores
     )
 
 
@@ -243,9 +243,11 @@ def ivf_scan_kernel(q, db_main, db_tail, slot_blk, slot_q, k8=16):
     """
     Scans inverted-list blocks for the queries that probe them.
 
-    Each slot pairs one IVF_BLOCK-vector block with up to 128 queries. The
-    slot's block and query rows are read at run time, so one compiled kernel
-    serves every batch with the same shapes.
+    Each slot pairs n_b IVF_BLOCK-vector blocks (normally of one list) with up
+    to 128 queries, and returns each query's top k8 over all n_b * IVF_BLOCK
+    vectors. The queries are gathered and transposed once per slot. The slot's
+    blocks and query rows are read at run time, so one compiled kernel serves
+    every batch with the same shapes.
 
     Blocks are stored partition-major, so a block loads with at most two DMAs
     of contiguous rows. With (n_full, tail) = ivf_split(d), W = IVF_BLOCK and
@@ -259,21 +261,25 @@ def ivf_scan_kernel(q, db_main, db_tail, slot_blk, slot_q, k8=16):
                   (bfloat16 or float32)
         db_main:  [n_blocks * 128, n_full * W] @ HBM (same dtype as q)
         db_tail:  [n_blocks * tail, W] @ HBM (same dtype as q)
-        slot_blk: [n_slots, 2] int32 @ HBM, first row of the slot's block in
-                  db_main and in db_tail
+        slot_blk: [n_slots, 2 * n_b] int32 @ HBM; columns 2b and 2b+1 hold the
+                  first row of the slot's block b in db_main and in db_tail
         slot_q:   [n_slots * 128, 1] int32 @ HBM, query row for each slot row
         k8:       results per slot row; positive multiple of 8, <= IVF_BLOCK
 
     Returns (P = number of programs; slots split evenly over them):
         vals: [n_slots * 128, k8] float32 @ HBM, best scores, descending
-        ids:  [n_slots * 128, k8] uint32 @ HBM, column within the block
+        ids:  [n_slots * 128, k8] uint32 @ HBM, b * IVF_BLOCK + column within
+              block b
     """
     _, d = q.shape
-    n_slots = slot_blk.shape[0]
+    n_slots, n_b2 = slot_blk.shape
+    n_b = n_b2 // 2
     W = IVF_BLOCK
+    WB = n_b * W
     n_full, tail = ivf_split(d)
     n_k = n_full + (1 if tail else 0)
     kernel_assert(k8 > 0 and k8 % 8 == 0 and k8 <= W, f"bad k8={k8}")
+    kernel_assert(n_b >= 1 and n_b2 == 2 * n_b and WB <= MAX8_MAX, f"bad blocks per slot {n_b}")
     kernel_assert(slot_q.shape[0] == n_slots * Q_TILE, "slot_q must have 128 rows per slot")
     if n_full:
         kernel_assert(db_main.shape[1] == n_full * W, "db_main does not match d")
@@ -283,7 +289,7 @@ def ivf_scan_kernel(q, db_main, db_tail, slot_blk, slot_q, k8=16):
     n_s = n_slots // n_prog
     n_rounds = k8 // 8
     itemsize = 4 if q.dtype == nl.float32 else 2
-    need = ivf_sbuf_bytes_per_partition(d, n_s, k8, itemsize)
+    need = ivf_sbuf_bytes_per_partition(d, n_s, k8, itemsize, n_b)
     kernel_assert(need <= nl.tile_size.sbuf_fmax_bytes,
                   f"needs {need} SBUF bytes per partition, have {nl.tile_size.sbuf_fmax_bytes}")
 
@@ -296,13 +302,16 @@ def ivf_scan_kernel(q, db_main, db_tail, slot_blk, slot_q, k8=16):
     nisa.dma_copy(dst=idx_all[0:Q_TILE, 0:n_s],
                   src=slot_q.ap(pattern=[[1, Q_TILE], [Q_TILE, n_s]], offset=s_base * Q_TILE),
                   dge_mode=nisa.dge_mode.hwdge)
-    bm_all = nl.ndarray((1, n_s), dtype=nl.int32, buffer=nl.sbuf)
-    bt_all = nl.ndarray((1, n_s), dtype=nl.int32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=bm_all[0:1, 0:n_s],
-                  src=slot_blk.ap(pattern=[[2 * n_s, 1], [2, n_s]], offset=s_base * 2),
+    # bm_all[0, i*n_b + b] / bt_all[...]: rows of block b of slot i.
+    bm_all = nl.ndarray((1, n_s * n_b), dtype=nl.int32, buffer=nl.sbuf)
+    bt_all = nl.ndarray((1, n_s * n_b), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=bm_all[0:1, 0:n_s * n_b],
+                  src=slot_blk.ap(pattern=[[2 * n_s * n_b, 1], [2, n_s * n_b]],
+                                  offset=s_base * 2 * n_b),
                   dge_mode=nisa.dge_mode.hwdge)
-    nisa.dma_copy(dst=bt_all[0:1, 0:n_s],
-                  src=slot_blk.ap(pattern=[[2 * n_s, 1], [2, n_s]], offset=s_base * 2 + 1),
+    nisa.dma_copy(dst=bt_all[0:1, 0:n_s * n_b],
+                  src=slot_blk.ap(pattern=[[2 * n_s * n_b, 1], [2, n_s * n_b]],
+                                  offset=s_base * 2 * n_b + 1),
                   dge_mode=nisa.dge_mode.hwdge)
     # Results of every slot stay in SBUF and leave in two DMAs at the end.
     fv_all = nl.ndarray((Q_TILE, n_s * k8), dtype=nl.float32, buffer=nl.sbuf)
@@ -314,11 +323,11 @@ def ivf_scan_kernel(q, db_main, db_tail, slot_blk, slot_q, k8=16):
     dm_b = [nl.ndarray((P_MAX, max(n_full, 1) * W), dtype=db_main.dtype, buffer=nl.sbuf)
             for _ in range(2)]
     dt_b = [nl.ndarray((P_MAX, W), dtype=db_tail.dtype, buffer=nl.sbuf) for _ in range(2)]
-    sc_b = [nl.ndarray((Q_TILE, W), dtype=nl.float32, buffer=nl.sbuf) for _ in range(2)]
+    sc_b = [nl.ndarray((Q_TILE, WB), dtype=nl.float32, buffer=nl.sbuf) for _ in range(2)]
 
     for i in range(n_s):
         b = i % 2
-        qg, qt, dm, dtl, sc = qg_b[b], qt_b[b], dm_b[b], dt_b[b], sc_b[b]
+        qg, qt, sc = qg_b[b], qt_b[b], sc_b[b]
 
         # Gather the slot's query rows, then transpose them to [d, 128] tiles.
         nisa.dma_copy(dst=qg[0:Q_TILE, 0:d],
@@ -331,27 +340,32 @@ def ivf_scan_kernel(q, db_main, db_tail, slot_blk, slot_q, k8=16):
             nisa.nc_transpose(dst=tp[0:kd, 0:Q_TILE], data=qg[0:Q_TILE, k0:k0 + kd])
             nisa.tensor_copy(dst=qt[0:kd, k_idx, 0:Q_TILE], src=tp[0:kd, 0:Q_TILE])
 
-        # Load the slot's block: one DMA per part, contiguous rows.
-        if n_full:
-            nisa.dma_copy(dst=dm[0:P_MAX, 0:n_full * W],
-                          src=db_main[nl.ds(bm_all[0:1, i:i + 1], P_MAX), 0:n_full * W])
-        if tail:
-            nisa.dma_copy(dst=dtl[0:tail, 0:W],
-                          src=db_tail[nl.ds(bt_all[0:1, i:i + 1], tail), 0:W])
-
-        ps = nl.ndarray((Q_TILE, W), dtype=nl.float32, buffer=nl.psum)
-        for k_idx in range(n_full):
-            nisa.nc_matmul(dst=ps[0:Q_TILE, 0:W], stationary=qt[0:P_MAX, k_idx, 0:Q_TILE],
-                           moving=dm[0:P_MAX, k_idx * W:(k_idx + 1) * W], accumulate=(k_idx > 0))
-        if tail:
-            nisa.nc_matmul(dst=ps[0:Q_TILE, 0:W], stationary=qt[0:tail, n_full, 0:Q_TILE],
-                           moving=dtl[0:tail, 0:W], accumulate=(n_full > 0))
-        nisa.activation(dst=sc[0:Q_TILE, 0:W], data=ps[0:Q_TILE, 0:W], op=nl.copy)
+        for blk in range(n_b):
+            j = i * n_b + blk
+            bb = j % 2
+            dm, dtl = dm_b[bb], dt_b[bb]
+            # Load block blk of the slot: one DMA per part, contiguous rows.
+            if n_full:
+                nisa.dma_copy(dst=dm[0:P_MAX, 0:n_full * W],
+                              src=db_main[nl.ds(bm_all[0:1, j:j + 1], P_MAX), 0:n_full * W])
+            if tail:
+                nisa.dma_copy(dst=dtl[0:tail, 0:W],
+                              src=db_tail[nl.ds(bt_all[0:1, j:j + 1], tail), 0:W])
+            ps = nl.ndarray((Q_TILE, W), dtype=nl.float32, buffer=nl.psum)
+            for k_idx in range(n_full):
+                nisa.nc_matmul(dst=ps[0:Q_TILE, 0:W], stationary=qt[0:P_MAX, k_idx, 0:Q_TILE],
+                               moving=dm[0:P_MAX, k_idx * W:(k_idx + 1) * W],
+                               accumulate=(k_idx > 0))
+            if tail:
+                nisa.nc_matmul(dst=ps[0:Q_TILE, 0:W], stationary=qt[0:tail, n_full, 0:Q_TILE],
+                               moving=dtl[0:tail, 0:W], accumulate=(n_full > 0))
+            nisa.activation(dst=sc[0:Q_TILE, blk * W:(blk + 1) * W], data=ps[0:Q_TILE, 0:W],
+                            op=nl.copy)
 
         for r_idx in range(n_rounds):
             c0 = i * k8 + r_idx * 8
-            nisa.max8(dst=fv_all[0:Q_TILE, c0:c0 + 8], src=sc[0:Q_TILE, 0:W])
-            nisa.nc_match_replace8(dst=sc[0:Q_TILE, 0:W], data=sc[0:Q_TILE, 0:W],
+            nisa.max8(dst=fv_all[0:Q_TILE, c0:c0 + 8], src=sc[0:Q_TILE, 0:WB])
+            nisa.nc_match_replace8(dst=sc[0:Q_TILE, 0:WB], data=sc[0:Q_TILE, 0:WB],
                                    vals=fv_all[0:Q_TILE, c0:c0 + 8], imm=NEG_FILL,
                                    dst_idx=fi_all[0:Q_TILE, c0:c0 + 8])
 
