@@ -98,18 +98,19 @@ def _to_torch(a):
     return torch.from_numpy(np.ascontiguousarray(a))
 
 
-def _join_programs(vals, ids, q_t, segment, k8):
-    """Kernel output [P*Q, k8] -> [Q, P*k8] with segment-wide ids.
+def _join_programs(vals, ids, Q, S, G, k8):
+    """Kernel output [G*P*Q, k8] -> G pairs (scores [Q, P*k8], ids [Q, P*k8]),
+    one per segment, with ids relative to the segment start.
 
     The kernel runs as P programs (one per physical core, P=2 under LNC=2);
-    program p scans columns p*S/P .. (p+1)*S/P and writes rows p*Q .. p*Q+Q-1.
+    for segment g, program p scans columns p*S/P .. (p+1)*S/P and writes rows
+    (g*P + p)*Q .. +Q-1.
     """
-    Q, S = q_t.shape[1], segment.host.shape[1]
-    n_prog = vals.shape[0] // Q
-    vals = vals.reshape(n_prog, Q, k8)
-    ids = ids.astype(np.int64).reshape(n_prog, Q, k8)
-    ids = ids + (np.arange(n_prog) * (S // n_prog))[:, None, None]
-    return np.hstack(list(vals)), np.hstack(list(ids))
+    n_prog = vals.shape[0] // (G * Q)
+    vals = vals.reshape(G, n_prog, Q, k8)
+    ids = ids.astype(np.int64).reshape(G, n_prog, Q, k8)
+    ids = ids + (np.arange(n_prog) * (S // n_prog))[None, :, None, None]
+    return [(np.hstack(list(v)), np.hstack(list(i))) for v, i in zip(vals, ids)]
 
 
 class StandardNeuronResources:
@@ -138,43 +139,38 @@ class StandardNeuronResources:
     def getBackend(self):
         return self.backend
 
-    def _to_device(self, segment):
-        """Copy a host segment to its NeuronCore's memory (torch-neuronx)."""
+    def _upload(self, host, device):
+        """Copy a host array to a NeuronCore's memory (torch-neuronx)."""
         import torch_neuronx  # noqa: F401  (registers the "neuron" device)
-        segment.dev = _to_torch(segment.host).to(f"neuron:{segment.device}")
-        segment.dirty = False
+        return _to_torch(host).to(f"neuron:{device}")
 
-    def _flash_topk(self, q_t, segment, k8, chunk_w, q_dev=None):
-        """Top candidates of one segment: (scores [Q, P*k8] float32, ids [Q, P*k8])."""
-        return self._finish(self._launch(q_t, segment, k8, chunk_w, q_dev), q_t, segment, k8)
-
-    def _launch(self, q_t, segment, k8, chunk_w, q_dev=None):
-        """Start the kernel on one segment. On a NeuronCore this returns device
-        tensors without waiting, so several launches can queue up."""
+    def _launch(self, q_t, db, k8, chunk_w, seg, q_dev=None):
+        """Start the kernel on the segments in db ([d, G*seg], a host array or,
+        for the neuron backend, a device tensor). On a NeuronCore this returns
+        device tensors without waiting, so several launches can queue up."""
         if self.backend == "emulate":
             from faiss.neuron_emulate import flash_topk_emulated
-            return flash_topk_emulated(q_t, segment.host, k8=k8, chunk_w=chunk_w)
+            return [flash_topk_emulated(q_t, db[:, g0:g0 + seg], k8=k8, chunk_w=chunk_w)
+                    for g0 in range(0, db.shape[1], seg)]
         if self.backend == "simulate":
             if self._simulated is None:
                 import nki
                 from faiss.neuron_kernels import flash_topk_kernel
                 self._simulated = nki.simulate(flash_topk_kernel)
-            vals, ids = self._simulated(q_t, segment.host, k8=k8, chunk_w=chunk_w)
-            return _join_programs(np.asarray(vals), np.asarray(ids), q_t, segment, k8)
-        if segment.dirty:
-            self._to_device(segment)
+            vals, ids = self._simulated(q_t, db, k8=k8, chunk_w=chunk_w, seg=seg)
+            return _join_programs(np.asarray(vals), np.asarray(ids), q_t.shape[1], seg,
+                                  db.shape[1] // seg, k8)
         if q_dev is None:
-            q_dev = _to_torch(q_t).to(segment.dev.device)
+            q_dev = _to_torch(q_t).to(db.device)
         from faiss.neuron_kernels import flash_topk_kernel
-        return flash_topk_kernel(q_dev, segment.dev, k8=k8, chunk_w=chunk_w)
+        return flash_topk_kernel(q_dev, db, k8=k8, chunk_w=chunk_w, seg=seg)
 
-    def _finish(self, launched, q_t, segment, k8):
-        """Wait for a _launch result and return it as host arrays."""
+    def _finish(self, launched, Q, seg, G, k8):
+        """Wait for a _launch result; returns one (scores, ids) pair per segment."""
         if self.backend != "neuron":
             return launched
         vals, ids = launched
-        return _join_programs(vals.cpu().numpy(), ids.cpu().numpy(), q_t, segment, k8)
-
+        return _join_programs(vals.cpu().numpy(), ids.cpu().numpy(), Q, seg, G, k8)
 
     def _pool(self, n):
         """Thread pool with n workers, kept across searches."""
@@ -195,7 +191,8 @@ class NeuronIndexConfig:
         self.devices = None               # list of NeuronCores to shard over; overrides device
         self.storage_dtype = "bfloat16"   # or "float32"
         self.chunk_w = 4096               # vectors per selection chunk, multiple of 512
-        self.segment = 262144             # vectors per kernel call, multiple of chunk_w
+        self.segment = 262144             # vectors per segment, multiple of chunk_w
+        self.segments_per_call = 4        # segments of one NeuronCore scanned per kernel launch
 
 
 class NeuronIndexFlatConfig(NeuronIndexConfig):
@@ -216,13 +213,12 @@ class NeuronClonerOptions:
 
 
 class _Segment:
-    """One fixed-size slice of the database: host copy plus optional device copy."""
+    """One fixed-size slice of the database (host copy) and its NeuronCore."""
 
     def __init__(self, d, size, dtype, device):
         self.host = np.zeros((d + 2, size), dtype=dtype)
         self.host[d, :] = _PAD_BIAS
         self.device = device
-        self.dev = None
         self.dirty = True
 
 
@@ -306,6 +302,7 @@ class NeuronIndexFlat:
     def reset(self):
         self.ntotal = 0
         self._segments = []
+        self._dev_groups = {}   # tuple of segment numbers -> device tensor [d+2, G*segment]
 
     def add(self, x):
         x = np.ascontiguousarray(x, dtype="float32")
@@ -385,41 +382,75 @@ class NeuronIndexFlat:
         q[:, d:] = 1.0
         q_t = np.ascontiguousarray(q.T.astype(self._dtype))
 
-        # Launches return without waiting, so each worker queues the kernels
-        # on its NeuronCores first (one query upload per core), then collects
-        # the results. A few workers keep a blocked launch on one core from
-        # holding up the others; more workers only contend for the GIL.
         res = self._res
+        groups = self._launch_groups()
 
-        def run(seg_ids):
+        def run(work):
+            """Queue the kernels for these groups, then collect the results."""
             q_dev = {}
             launched = []
-            for s in seg_ids:
-                seg = self._segments[s]
+            for g in work:
+                device = self._segments[g[0]].device
                 if res.backend == "neuron":
-                    if seg.dirty:
-                        res._to_device(seg)
-                    if seg.device not in q_dev:
-                        q_dev[seg.device] = _to_torch(q_t).to(seg.dev.device)
-                launched.append(res._launch(q_t, seg, k8, chunk_w, q_dev.get(seg.device)))
+                    db = self._dev_groups[g]
+                    if device not in q_dev:
+                        q_dev[device] = _to_torch(q_t).to(db.device)
+                elif len(g) == 1:
+                    db = self._segments[g[0]].host
+                else:
+                    db = np.hstack([self._segments[s].host for s in g])
+                launched.append(res._launch(q_t, db, k8, chunk_w, seg_size, q_dev.get(device)))
             out = []
-            for s, l in zip(seg_ids, launched):
-                v, i = res._finish(l, q_t, self._segments[s], k8)
-                out.append((np.asarray(v, dtype="float32")[:n],
-                            np.asarray(i).astype("int64")[:n] + s * seg_size))
+            for g, l in zip(work, launched):
+                for s, (v, i) in zip(g, res._finish(l, bucket, seg_size, len(g), k8)):
+                    out.append((np.asarray(v, dtype="float32")[:n],
+                                np.asarray(i).astype("int64")[:n] + s * seg_size))
             return out
 
+        # Kernel launches return without waiting, so each worker queues the
+        # kernels on its NeuronCores first (one query upload per core), then
+        # collects the results. A few workers keep a blocked launch on one core
+        # from holding up the others; more workers only contend for the GIL.
         devices = sorted({seg.device for seg in self._segments})
         n_workers = min(len(devices), _SEARCH_WORKERS) if res.backend == "neuron" else 1
-        # Worker w owns every n_workers-th core; segments stay in round-robin order.
-        work = [[s for s, seg in enumerate(self._segments)
-                 if devices.index(seg.device) % n_workers == w] for w in range(n_workers)]
+        # Worker w owns every n_workers-th core.
+        work = [[g for g in groups
+                 if devices.index(self._segments[g[0]].device) % n_workers == w]
+                for w in range(n_workers)]
         if n_workers == 1:
             results = run(work[0])
         else:
             results = [r for rs in res._pool(n_workers).map(run, work) for r in rs]
         return _merge_candidates(np.hstack([v for v, _ in results]),
                                  np.hstack([i for _, i in results]), k)
+
+    def _launch_groups(self):
+        """Segments searched by one kernel launch: up to segments_per_call
+        segments of the same NeuronCore, in launch order (round-robin over the
+        cores). For the neuron backend, also brings the device copies up to date."""
+        per_call = 1 if self._res.backend == "emulate" else max(1, self._config.segments_per_call)
+        by_device = {}
+        for s, seg in enumerate(self._segments):
+            by_device.setdefault(seg.device, []).append(s)
+        runs = [[tuple(segs[i:i + per_call]) for i in range(0, len(segs), per_call)]
+                for segs in by_device.values()]
+        groups = [g for rank in range(max(map(len, runs))) for r in runs if rank < len(r)
+                  for g in [r[rank]]]
+        if self._res.backend == "neuron":
+            live = {}
+            for g in groups:
+                t = self._dev_groups.get(g)
+                if t is None or any(self._segments[s].dirty for s in g):
+                    t = None
+                    self._dev_groups.pop(g, None)
+                    host = self._segments[g[0]].host if len(g) == 1 else \
+                        np.hstack([self._segments[s].host for s in g])
+                    t = self._res._upload(host, self._segments[g[0]].device)
+                live[g] = t
+            for seg in self._segments:
+                seg.dirty = False
+            self._dev_groups = live
+        return groups
 
     def search(self, x, k, *, params=None, D=None, I=None):
         if params is not None:

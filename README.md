@@ -49,16 +49,19 @@ the results; ids match the single-core run exactly. trn2.48xlarge, d=768, k=10, 
 
 | vectors | cores | 128 queries | 1024 queries |
 |---|---|---|---|
-| 1M | 1 | 32,230 QPS | 45,212 QPS |
-| 1M | 4 | 56,393 QPS | 111,175 QPS |
-| 16M | 1 | 2,589 QPS | 3,259 QPS |
-| 16M | 4 | 6,351 QPS | 10,373 QPS |
-| 16M | 16 | 7,068 QPS | 23,787 QPS |
-| 16M | 64 | 6,711 QPS | 29,528 QPS |
+| 1M | 1 | 27,574 QPS | 45,762 QPS |
+| 1M | 4 | 57,201 QPS | 112,080 QPS |
+| 16M | 1 | 2,589 QPS* | 3,259 QPS* |
+| 16M | 4 | 6,448 QPS | 10,785 QPS |
+| 16M | 16 | 13,284 QPS | 25,576 QPS |
+| 16M | 64 | 6,367 QPS | 29,133 QPS |
 
-Four host threads drive the cores (`FAISS_NEURON_SEARCH_WORKERS`). Each queues one kernel
-launch per segment on its cores, then collects the results. At 16M vectors and 16 or more
-cores, the host cost of those launches (about 0.13 ms each) limits throughput.
+\* measured with `segments_per_call = 1`.
+
+One kernel launch scans up to `config.segments_per_call` (default 4) segments of a core.
+Four host threads drive the cores (`FAISS_NEURON_SEARCH_WORKERS`); each queues its
+launches, then collects the results. With 64 cores at 16M vectors each core holds one
+segment, so per-core host work (query upload, launch, readback) limits throughput.
 
 ## How it works
 

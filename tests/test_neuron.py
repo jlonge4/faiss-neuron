@@ -106,6 +106,20 @@ class TestNeuronIndexFlat(unittest.TestCase):
     def test_nq_over_128(self):
         self.do_test(faiss.METRIC_L2, "float32", nq=200)
 
+    def test_add_after_search(self):
+        # Adding to a searched index changes which segments share a kernel launch.
+        d, nb = 32, 3000
+        _, xb, xq = get_dataset_2(d, 0, nb, 20)
+        res = faiss.StandardNeuronResources(BACKEND)
+        config = small_config()
+        config.segments_per_call = 2
+        index = faiss.NeuronIndexFlatL2(res, d, config)
+        ref = faiss.IndexFlatL2(d)
+        for i0, i1 in [(0, 1500), (1500, 2100), (2100, nb)]:
+            index.add(xb[i0:i1])
+            ref.add(xb[i0:i1])
+            np.testing.assert_array_equal(index.search(xq, 10)[1], ref.search(xq, 10)[1])
+
     def test_fewer_vectors_than_k(self):
         res = faiss.StandardNeuronResources(BACKEND)
         index = faiss.NeuronIndexFlatL2(res, 16, small_config())
