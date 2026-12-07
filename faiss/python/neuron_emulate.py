@@ -35,23 +35,29 @@ def _select(scores, k8):
     return vals, pos
 
 
-def flash_topk_emulated(q_t, db_t, k8=16, chunk_w=4096):
+def flash_topk_emulated(q_t, db_t, k8=16, chunk_w=4096, kc=0):
+    """Same results as flash_topk_kernel on one segment and one program:
+    (vals [Q, k8 + 1], ids [Q, k8]); column k8 of vals is the largest kc-th
+    best score of any chunk."""
     d, Q = q_t.shape
     d_db, S = db_t.shape
+    kc = kc or k8
     assert d == d_db
     assert k8 > 0 and k8 % 8 == 0 and k8 <= chunk_w and S % chunk_w == 0
+    assert kc % 8 == 0 and kc <= k8 and (S // chunk_w) * kc >= k8
 
     qf = np.asarray(q_t, dtype=np.float32)
     dbf = np.asarray(db_t, dtype=np.float32)
     n_c = S // chunk_w
-    cand_v = np.empty((Q, n_c * k8), np.float32)
-    cand_i = np.empty((Q, n_c * k8), np.int64)
+    cand_v = np.empty((Q, n_c * kc), np.float32)
+    cand_i = np.empty((Q, n_c * kc), np.int64)
     for c in range(n_c):
         c0 = c * chunk_w
         scores = qf.T @ dbf[:, c0:c0 + chunk_w]
-        v, p = _select(scores.astype(np.float32), k8)
-        cand_v[:, c * k8:(c + 1) * k8] = v
-        cand_i[:, c * k8:(c + 1) * k8] = p + c0
+        v, p = _select(scores.astype(np.float32), kc)
+        cand_v[:, c * kc:(c + 1) * kc] = v
+        cand_i[:, c * kc:(c + 1) * kc] = p + c0
+    m = cand_v[:, kc - 1::kc].max(axis=1)
     vals, col = _select(cand_v, k8)
     ids = np.take_along_axis(cand_i, col, axis=1)
-    return vals, ids.astype(np.uint32)
+    return np.hstack([vals, m[:, None]]), ids.astype(np.uint32)

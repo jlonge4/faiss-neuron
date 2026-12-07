@@ -40,19 +40,54 @@ def small_config(storage_dtype="float32"):
     return config
 
 
+def run_recheck(tc, backend):
+    # Every query's top 16 lies in one chunk, so keeping 8 results per
+    # chunk misses some: the recheck must restore the exact result.
+    d, nb, nq, k = 32, 4096, 20, 16
+    rs = np.random.RandomState(7)
+    xq = rs.randn(nq, d).astype("float32")
+    xb = rs.randn(nb, d).astype("float32") * 10
+    xb[512:512 + nq * k] = np.repeat(xq, k, axis=0) + rs.randn(nq * k, d).astype("float32") * 0.1
+    res = faiss.StandardNeuronResources(backend)
+    config = small_config()
+    config.segment = 4096
+    index = faiss.NeuronIndexFlatL2(res, d, config)
+    index.add(xb)
+    ref = faiss.IndexFlatL2(d)
+    ref.add(xb)
+    Dref, Iref = ref.search(xq, k)
+    D, I = index.search(xq, k)
+    tc.assertGreater(index.n_rechecked, 0)
+    np.testing.assert_array_equal(I, Iref)
+    np.testing.assert_allclose(D, Dref, rtol=1e-4, atol=1e-3)
+    # Most queries needed the recheck, so the next searches skip the reduced
+    # per-chunk selection (no second pass) and stay exact.
+    n0 = index.n_rechecked
+    tc.assertGreater(index._exact_batches, 0)
+    np.testing.assert_array_equal(index.search(xq, k)[1], Iref)
+    tc.assertEqual(index.n_rechecked, n0)
+
+
 class TestFlashTopkKernelAlgorithm(unittest.TestCase):
     """Per-chunk top-k plus the in-kernel merge is exact (emulated kernel)."""
 
-    def do_test(self, d, nq, S, k8, chunk_w):
+    def do_test(self, d, nq, S, k8, chunk_w, kc=0):
         rs = np.random.RandomState(123)
         q_t = rs.randn(d, nq).astype("float32")
         db_t = rs.randn(d, S).astype("float32")
-        vals, ids = flash_topk_emulated(q_t, db_t, k8=k8, chunk_w=chunk_w)
+        vals, ids = flash_topk_emulated(q_t, db_t, k8=k8, chunk_w=chunk_w, kc=kc)
         scores = q_t.T @ db_t
         Iref = np.argsort(-scores, axis=1, kind="stable")[:, :k8]
-        np.testing.assert_array_equal(ids.astype("int64"), Iref)
+        # Column k8 is the largest kc-th best score over the chunks.
+        kc = kc or k8
+        per_chunk = -np.sort(-scores.reshape(nq, S // chunk_w, chunk_w), axis=2)
+        np.testing.assert_allclose(vals[:, k8], per_chunk[:, :, kc - 1].max(1), rtol=1e-5)
+        # With kc < k8, rows whose k8-th result beats every chunk's kc-th best
+        # are exact; with kc == k8 all rows are.
+        exact = vals[:, k8] < vals[:, k8 - 1] if kc < k8 else np.ones(nq, bool)
+        np.testing.assert_array_equal(ids[exact].astype("int64"), Iref[exact])
         np.testing.assert_allclose(
-            vals, np.take_along_axis(scores, Iref, axis=1), rtol=1e-5)
+            vals[exact, :k8], np.take_along_axis(scores, Iref, axis=1)[exact], rtol=1e-5)
 
     def test_one_chunk(self):
         self.do_test(32, 4, 512, 8, 512)
@@ -62,6 +97,9 @@ class TestFlashTopkKernelAlgorithm(unittest.TestCase):
 
     def test_k8_not_power_of_2(self):
         self.do_test(64, 7, 8192, 24, 4096)
+
+    def test_fewer_per_chunk(self):
+        self.do_test(32, 50, 8192, 16, 512, kc=8)
 
 
 class TestNeuronIndexFlat(unittest.TestCase):
@@ -119,6 +157,9 @@ class TestNeuronIndexFlat(unittest.TestCase):
             index.add(xb[i0:i1])
             ref.add(xb[i0:i1])
             np.testing.assert_array_equal(index.search(xq, 10)[1], ref.search(xq, 10)[1])
+
+    def test_recheck(self):
+        run_recheck(self, BACKEND)
 
     def test_fewer_vectors_than_k(self):
         res = faiss.StandardNeuronResources(BACKEND)
@@ -206,6 +247,7 @@ class TestNeuronSimulator(unittest.TestCase):
         res = faiss.StandardNeuronResources("simulate")
         config = faiss.NeuronIndexFlatConfig()
         config.segment = 4096
+        config.segments_per_call = 4   # one launch scans all three segments
         index = faiss.NeuronIndexFlat(res, d, metric, config)
         index.add(xb)
         D, I = index.search(xq, k)
@@ -218,6 +260,9 @@ class TestNeuronSimulator(unittest.TestCase):
 
     def test_IP(self):
         self.do_test(faiss.METRIC_INNER_PRODUCT)
+
+    def test_recheck(self):
+        run_recheck(self, "simulate")
 
 
 if __name__ == "__main__":

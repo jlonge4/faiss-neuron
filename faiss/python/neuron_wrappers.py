@@ -48,6 +48,10 @@ _INVALID_SCORE = -1.0e29
 # Host threads that drive the NeuronCores during a search.
 _SEARCH_WORKERS = int(os.environ.get("FAISS_NEURON_SEARCH_WORKERS", "4"))
 _FLT_MAX = float(np.finfo(np.float32).max)
+# Above this fraction of rechecked queries in a batch, the next _EXACT_BATCHES
+# batches keep k8 results per chunk instead of chunk_candidates.
+_RECHECK_LIMIT = 0.1
+_EXACT_BATCHES = 64
 
 # Per-partition SBUF bytes the kernel may use (nl.tile_size.sbuf_fmax_bytes on
 # trn2). The kernel checks the real value at compile time; this copy lets the
@@ -99,18 +103,20 @@ def _to_torch(a):
 
 
 def _join_programs(vals, ids, Q, S, G, k8):
-    """Kernel output [G*P*Q, k8] -> G pairs (scores [Q, P*k8], ids [Q, P*k8]),
-    one per segment, with ids relative to the segment start.
+    """Kernel output (vals [G*P*Q, k8+1], ids [G*P*Q, k8]) -> G triples
+    (scores [Q, P*k8], ids [Q, P*k8], m [Q]), one per segment, with ids
+    relative to the segment start; m is the largest kc-th best chunk score.
 
     The kernel runs as P programs (one per physical core, P=2 under LNC=2);
     for segment g, program p scans columns p*S/P .. (p+1)*S/P and writes rows
     (g*P + p)*Q .. +Q-1.
     """
     n_prog = vals.shape[0] // (G * Q)
-    vals = vals.reshape(G, n_prog, Q, k8)
+    vals = vals.reshape(G, n_prog, Q, k8 + 1)
     ids = ids.astype(np.int64).reshape(G, n_prog, Q, k8)
     ids = ids + (np.arange(n_prog) * (S // n_prog))[None, :, None, None]
-    return [(np.hstack(list(v)), np.hstack(list(i))) for v, i in zip(vals, ids)]
+    return [(np.hstack(list(v[..., :k8])), np.hstack(list(i)), v[..., k8].max(axis=0))
+            for v, i in zip(vals, ids)]
 
 
 class StandardNeuronResources:
@@ -144,29 +150,32 @@ class StandardNeuronResources:
         import torch_neuronx  # noqa: F401  (registers the "neuron" device)
         return _to_torch(host).to(f"neuron:{device}")
 
-    def _launch(self, q_t, db, k8, chunk_w, seg, q_dev=None):
+    def _launch(self, q_t, db, k8, chunk_w, seg, kc, q_dev=None):
         """Start the kernel on the segments in db ([d, G*seg], a host array or,
         for the neuron backend, a device tensor). On a NeuronCore this returns
         device tensors without waiting, so several launches can queue up."""
         if self.backend == "emulate":
             from faiss.neuron_emulate import flash_topk_emulated
-            return [flash_topk_emulated(q_t, db[:, g0:g0 + seg], k8=k8, chunk_w=chunk_w)
-                    for g0 in range(0, db.shape[1], seg)]
+            out = []
+            for g0 in range(0, db.shape[1], seg):
+                v, i = flash_topk_emulated(q_t, db[:, g0:g0 + seg], k8=k8, chunk_w=chunk_w, kc=kc)
+                out.append((v[:, :k8], i, v[:, k8]))
+            return out
         if self.backend == "simulate":
             if self._simulated is None:
                 import nki
                 from faiss.neuron_kernels import flash_topk_kernel
                 self._simulated = nki.simulate(flash_topk_kernel)
-            vals, ids = self._simulated(q_t, db, k8=k8, chunk_w=chunk_w, seg=seg)
+            vals, ids = self._simulated(q_t, db, k8=k8, chunk_w=chunk_w, seg=seg, kc=kc)
             return _join_programs(np.asarray(vals), np.asarray(ids), q_t.shape[1], seg,
                                   db.shape[1] // seg, k8)
         if q_dev is None:
             q_dev = _to_torch(q_t).to(db.device)
         from faiss.neuron_kernels import flash_topk_kernel
-        return flash_topk_kernel(q_dev, db, k8=k8, chunk_w=chunk_w, seg=seg)
+        return flash_topk_kernel(q_dev, db, k8=k8, chunk_w=chunk_w, seg=seg, kc=kc)
 
     def _finish(self, launched, Q, seg, G, k8):
-        """Wait for a _launch result; returns one (scores, ids) pair per segment."""
+        """Wait for a _launch result; returns one (scores, ids, m) triple per segment."""
         if self.backend != "neuron":
             return launched
         vals, ids = launched
@@ -192,7 +201,9 @@ class NeuronIndexConfig:
         self.storage_dtype = "bfloat16"   # or "float32"
         self.chunk_w = 4096               # vectors per selection chunk, multiple of 512
         self.segment = 262144             # vectors per segment, multiple of chunk_w
-        self.segments_per_call = 4        # segments of one NeuronCore scanned per kernel launch
+        self.segments_per_call = None     # segments of one NeuronCore per kernel launch;
+                                          # None: 4 when sharded over several cores, else 1
+        self.chunk_candidates = 8         # results kept per chunk before the merge; 0 = k
 
 
 class NeuronIndexFlatConfig(NeuronIndexConfig):
@@ -259,6 +270,8 @@ class NeuronIndexFlat:
         self._config = config
         self.verbose = False
         self.is_trained = True
+        self.n_rechecked = 0   # queries searched again because a chunk kept too few results
+        self._exact_batches = 0  # batches left that skip chunk_candidates (see search)
 
         cpu_index = None
         if isinstance(d_or_index, Index):
@@ -372,8 +385,9 @@ class NeuronIndexFlat:
             q -= 128
         return chunk_w, q
 
-    def _search_batch(self, x, k, k8, chunk_w, bucket):
-        """Search up to `bucket` queries; returns (scores, ids, valid)."""
+    def _search_batch(self, x, k, k8, chunk_w, bucket, kc):
+        """Search up to `bucket` queries; returns (scores, ids, valid, m), where
+        m is the largest kc-th best score of any chunk."""
         n, d = x.shape
         seg_size = self._config.segment
         alpha = 2.0 if self.metric_type == METRIC_L2 else 1.0
@@ -399,12 +413,13 @@ class NeuronIndexFlat:
                     db = self._segments[g[0]].host
                 else:
                     db = np.hstack([self._segments[s].host for s in g])
-                launched.append(res._launch(q_t, db, k8, chunk_w, seg_size, q_dev.get(device)))
+                launched.append(res._launch(q_t, db, k8, chunk_w, seg_size, kc, q_dev.get(device)))
             out = []
             for g, l in zip(work, launched):
-                for s, (v, i) in zip(g, res._finish(l, bucket, seg_size, len(g), k8)):
+                for s, (v, i, m) in zip(g, res._finish(l, bucket, seg_size, len(g), k8)):
                     out.append((np.asarray(v, dtype="float32")[:n],
-                                np.asarray(i).astype("int64")[:n] + s * seg_size))
+                                np.asarray(i).astype("int64")[:n] + s * seg_size,
+                                np.asarray(m, dtype="float32")[:n]))
             return out
 
         # Kernel launches return without waiting, so each worker queues the
@@ -421,17 +436,23 @@ class NeuronIndexFlat:
             results = run(work[0])
         else:
             results = [r for rs in res._pool(n_workers).map(run, work) for r in rs]
-        return _merge_candidates(np.hstack([v for v, _ in results]),
-                                 np.hstack([i for _, i in results]), k)
+        S, I, valid = _merge_candidates(np.hstack([r[0] for r in results]),
+                                        np.hstack([r[1] for r in results]), k)
+        return S, I, valid, np.max([r[2] for r in results], axis=0)
 
     def _launch_groups(self):
         """Segments searched by one kernel launch: up to segments_per_call
         segments of the same NeuronCore, in launch order (round-robin over the
         cores). For the neuron backend, also brings the device copies up to date."""
-        per_call = 1 if self._res.backend == "emulate" else max(1, self._config.segments_per_call)
         by_device = {}
         for s, seg in enumerate(self._segments):
             by_device.setdefault(seg.device, []).append(s)
+        per_call = self._config.segments_per_call
+        if per_call is None:
+            # Grouping saves host launches, which matters with many cores; on a
+            # single core, one launch per segment overlaps better with the host.
+            per_call = 4 if len(by_device) > 1 else 1
+        per_call = 1 if self._res.backend == "emulate" else max(1, per_call)
         runs = [[tuple(segs[i:i + per_call]) for i in range(0, len(segs), per_call)]
                 for segs in by_device.values()]
         groups = [g for rank in range(max(map(len, runs))) for r in runs if rank < len(r)
@@ -467,11 +488,35 @@ class NeuronIndexFlat:
             raise RuntimeError(f"k={k} is larger than chunk_w={self._config.chunk_w}")
         if self.ntotal > 0 and n > 0:
             chunk_w, q_max = self._kernel_shape(k8)
+            # Results kept per chunk; fewer than k8 needs a recheck (see below).
+            kc = self._config.chunk_candidates or k8
+            n_c = self._config.segment // chunk_w // self._res.lnc
+            if kc % 8 or kc >= k8 or n_c * kc < k8:
+                kc = k8
             buckets = _query_buckets(q_max)
             for i0 in range(0, n, q_max):
                 xb = x[i0:i0 + q_max]
                 bucket = next(b for b in buckets if b >= len(xb))
-                S, Ires, valid = self._search_batch(xb, k, k8, chunk_w, bucket)
+                use_kc = kc
+                if self._exact_batches > 0:
+                    use_kc = k8
+                    self._exact_batches -= 1
+                S, Ires, valid, m = self._search_batch(xb, k, k8, chunk_w, bucket, use_kc)
+                if use_kc < k8:
+                    # A chunk kept only kc results. If its kc-th best is not
+                    # below the k-th result, it may have held more of the top k:
+                    # search those queries again keeping k8 per chunk.
+                    redo = np.flatnonzero(m >= S[:, k - 1])
+                    self.n_rechecked += len(redo)
+                    if len(redo) > _RECHECK_LIMIT * len(xb):
+                        # Data where chunks often hold many of the top k (e.g.
+                        # near-duplicates stored together) would pay for two
+                        # searches: keep k8 per chunk for a while, then retry.
+                        self._exact_batches = _EXACT_BATCHES
+                    if len(redo):
+                        b2 = next(b for b in buckets if b >= len(redo))
+                        S[redo], Ires[redo], valid[redo], _ = self._search_batch(
+                            xb[redo], k, k8, chunk_w, b2, k8)
                 if self.metric_type == METRIC_L2:
                     # |q|^2 of the rounded query that the kernel used.
                     qr = xb.astype(self._dtype).astype("float32")

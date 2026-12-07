@@ -25,10 +25,11 @@ host's 12 vCPUs.
 
 | queries per batch | Neuron | CPU | recall@10 vs CPU |
 |---|---|---|---|
-| 128 | 26,524 QPS (4.8 ms) | 32 QPS | 0.994 |
-| 1024 | 42,280 QPS (24.2 ms) | 112 QPS | 0.994 |
+| 128 | 33,161 QPS (3.9 ms) | 32 QPS | 0.994 |
+| 1024 | 59,953 QPS (17.1 ms) | 112 QPS | 0.994 |
 
-Times include copying queries in and results out. L2 runs at the same speed.
+Times include copying queries in and results out. L2 runs at the same speed. At k=32 a
+1024-query batch takes 20.4 ms.
 
 Accuracy against `IndexFlat`, same data, 1024 queries:
 
@@ -56,9 +57,11 @@ the results; ids match the single-core run exactly. trn2.48xlarge, d=768, k=10, 
 | 16M | 16 | 13,284 QPS | 25,576 QPS |
 | 16M | 64 | 6,367 QPS | 29,133 QPS |
 
-\* measured with `segments_per_call = 1`.
+Measured before `chunk_candidates` (below), which makes k=10 batches of 1024 queries about
+1.35x faster per core. \* measured with `segments_per_call = 1`.
 
-One kernel launch scans up to `config.segments_per_call` (default 4) segments of a core.
+When an index spans several cores, one kernel launch scans up to 4 segments of a core
+(`config.segments_per_call`).
 Four host threads drive the cores (`FAISS_NEURON_SEARCH_WORKERS`); each queues its
 launches, then collects the results. With 64 cores at 16M vectors each core holds one
 segment, so per-core host work (query upload, launch, readback) limits throughput.
@@ -70,9 +73,15 @@ segment, so per-core host work (query upload, launch, readback) limits throughpu
 - One NKI kernel (`faiss/python/neuron_kernels.py`) runs per segment. Under LNC=2 it runs on
   both physical cores, each scanning half of the segment. Database chunks and score tiles are
   double buffered, so loading, scoring and selection overlap. The TensorEngine computes
-  query-vector scores in PSUM. The VectorEngine keeps the top k per query with `max8` and
-  `nc_match_replace8`, first per 4096-vector chunk and then across the segment. Scores never
-  leave the chip; each segment returns k results per query, and the host merges segments.
+  query-vector scores in PSUM. The VectorEngine keeps the top 8 per query of each
+  4096-vector chunk with `max8` and `nc_match_replace8`, then the top k across the segment.
+  Scores never leave the chip; each segment returns k results per query, and the host merges
+  segments.
+- Keeping 8 per chunk is exact unless one chunk holds more than 8 of a query's top k. The
+  kernel also returns each query's largest 8th-best chunk score; when it is not below the
+  k-th result, the host searches that query again keeping k per chunk. If more than 10% of a
+  batch needs this (for example near-duplicates stored next to each other), the next 64
+  batches keep k per chunk directly.
 - L2 and inner product use the same kernel: each stored vector has two extra rows holding
   `-‖x‖²` (L2) or 0 (IP), and each query has two matching ones.
 - The kernel is compiled on the first search of each shape (10 to 30 s) and cached by
@@ -88,6 +97,9 @@ segment, so per-core host work (query upload, launch, readback) limits throughpu
 | `storage_dtype` | `"bfloat16"` | `"bfloat16"` or `"float32"` |
 | `segment` | 262144 | vectors per kernel call. Larger means fewer calls per search, longer compiles and fewer queries per call (SBUF limit). On trn2, 262,144 was fastest at 128 queries and tied at 1024, compared with 65,536, 131,072 and 524,288. |
 | `chunk_w` | 4096 | vectors per selection step, multiple of 512. Halved automatically when it does not fit in SBUF (fp32 at d=768 uses 2048). |
+| `chunk_candidates` | 8 | results kept per chunk before the segment-wide selection. 0 keeps k (one pass, no recheck). |
+| `devices` | None | logical NeuronCores to spread segments over; overrides `device` |
+| `segments_per_call` | None | segments of one core per kernel launch; None means 4 when `devices` has several cores, else 1 |
 
 `StandardNeuronResources(backend)` picks where the kernel runs:
 
@@ -104,7 +116,8 @@ The default, `auto`, picks the first one available.
 - Exact search only (`IndexFlatL2`, `IndexFlatIP`).
 - Neuron indexes are Python objects. To nest one in `IndexIDMap` or `IndexShards`, or to save
   it, convert it with `index_neuron_to_cpu` first.
-- One index uses one logical NeuronCore.
+- fp32 storage at d=768 with the default segment supports k=32 but not k=100; larger k needs a
+  smaller `segment`.
 
 ## Build and test
 
