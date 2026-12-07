@@ -45,6 +45,8 @@ from faiss.loader import *
 
 _PAD_BIAS = -1.0e30
 _INVALID_SCORE = -1.0e29
+# Host threads that drive the NeuronCores during a search.
+_SEARCH_WORKERS = int(os.environ.get("FAISS_NEURON_SEARCH_WORKERS", "4"))
 _FLT_MAX = float(np.finfo(np.float32).max)
 
 # Per-partition SBUF bytes the kernel may use (nl.tile_size.sbuf_fmax_bytes on
@@ -144,6 +146,11 @@ class StandardNeuronResources:
 
     def _flash_topk(self, q_t, segment, k8, chunk_w, q_dev=None):
         """Top candidates of one segment: (scores [Q, P*k8] float32, ids [Q, P*k8])."""
+        return self._finish(self._launch(q_t, segment, k8, chunk_w, q_dev), q_t, segment, k8)
+
+    def _launch(self, q_t, segment, k8, chunk_w, q_dev=None):
+        """Start the kernel on one segment. On a NeuronCore this returns device
+        tensors without waiting, so several launches can queue up."""
         if self.backend == "emulate":
             from faiss.neuron_emulate import flash_topk_emulated
             return flash_topk_emulated(q_t, segment.host, k8=k8, chunk_w=chunk_w)
@@ -159,8 +166,25 @@ class StandardNeuronResources:
         if q_dev is None:
             q_dev = _to_torch(q_t).to(segment.dev.device)
         from faiss.neuron_kernels import flash_topk_kernel
-        vals, ids = flash_topk_kernel(q_dev, segment.dev, k8=k8, chunk_w=chunk_w)
+        return flash_topk_kernel(q_dev, segment.dev, k8=k8, chunk_w=chunk_w)
+
+    def _finish(self, launched, q_t, segment, k8):
+        """Wait for a _launch result and return it as host arrays."""
+        if self.backend != "neuron":
+            return launched
+        vals, ids = launched
         return _join_programs(vals.cpu().numpy(), ids.cpu().numpy(), q_t, segment, k8)
+
+
+    def _pool(self, n):
+        """Thread pool with n workers, kept across searches."""
+        pool = getattr(self, "_executor", None)
+        if pool is None or pool._max_workers != n:
+            from concurrent.futures import ThreadPoolExecutor
+            if pool is not None:
+                pool.shutdown(wait=False)
+            pool = self._executor = ThreadPoolExecutor(n, thread_name_prefix="faiss-neuron")
+        return pool
 
 
 class NeuronIndexConfig:
@@ -361,35 +385,41 @@ class NeuronIndexFlat:
         q[:, d:] = 1.0
         q_t = np.ascontiguousarray(q.T.astype(self._dtype))
 
+        # Launches return without waiting, so each worker queues the kernels
+        # on its NeuronCores first (one query upload per core), then collects
+        # the results. A few workers keep a blocked launch on one core from
+        # holding up the others; more workers only contend for the GIL.
+        res = self._res
+
         def run(seg_ids):
-            """Search the given segments (all on one NeuronCore)."""
-            q_dev = None
-            if self._res.backend == "neuron":
-                seg0 = self._segments[seg_ids[0]]
-                if seg0.dirty:
-                    self._res._to_device(seg0)
-                q_dev = _to_torch(q_t).to(seg0.dev.device)
-            out = []
+            q_dev = {}
+            launched = []
             for s in seg_ids:
-                v, i = self._res._flash_topk(q_t, self._segments[s], k8, chunk_w, q_dev)
+                seg = self._segments[s]
+                if res.backend == "neuron":
+                    if seg.dirty:
+                        res._to_device(seg)
+                    if seg.device not in q_dev:
+                        q_dev[seg.device] = _to_torch(q_t).to(seg.dev.device)
+                launched.append(res._launch(q_t, seg, k8, chunk_w, q_dev.get(seg.device)))
+            out = []
+            for s, l in zip(seg_ids, launched):
+                v, i = res._finish(l, q_t, self._segments[s], k8)
                 out.append((np.asarray(v, dtype="float32")[:n],
                             np.asarray(i).astype("int64")[:n] + s * seg_size))
             return out
 
-        by_device = {}
-        for s, seg in enumerate(self._segments):
-            by_device.setdefault(seg.device, []).append(s)
-        groups = list(by_device.values())
-        if len(groups) > 1 and self._res.backend == "neuron":
-            # One thread per NeuronCore, so the cores search their segments in parallel.
-            from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(len(groups)) as pool:
-                results = [r for rs in pool.map(run, groups) for r in rs]
+        devices = sorted({seg.device for seg in self._segments})
+        n_workers = min(len(devices), _SEARCH_WORKERS) if res.backend == "neuron" else 1
+        # Worker w owns every n_workers-th core; segments stay in round-robin order.
+        work = [[s for s, seg in enumerate(self._segments)
+                 if devices.index(seg.device) % n_workers == w] for w in range(n_workers)]
+        if n_workers == 1:
+            results = run(work[0])
         else:
-            results = [r for g in groups for r in run(g)]
-        vals = np.hstack([v for v, _ in results])
-        ids = np.hstack([i for _, i in results])
-        return _merge_candidates(vals, ids, k)
+            results = [r for rs in res._pool(n_workers).map(run, work) for r in rs]
+        return _merge_candidates(np.hstack([v for v, _ in results]),
+                                 np.hstack([i for _, i in results]), k)
 
     def search(self, x, k, *, params=None, D=None, I=None):
         if params is not None:

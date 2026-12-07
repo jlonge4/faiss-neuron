@@ -49,15 +49,16 @@ the results; ids match the single-core run exactly. trn2.48xlarge, d=768, k=10, 
 
 | vectors | cores | 128 queries | 1024 queries |
 |---|---|---|---|
-| 1M | 1 | 27,345 QPS | 43,358 QPS |
-| 1M | 4 | 33,292 QPS | 100,715 QPS |
-| 16M | 1 | 1,951 QPS | 3,074 QPS |
-| 16M | 4 | 5,123 QPS | 10,285 QPS |
-| 16M | 16 | 4,214 QPS | 21,370 QPS |
-| 16M | 64 | 3,869 QPS | 18,249 QPS |
+| 1M | 1 | 32,230 QPS | 45,212 QPS |
+| 1M | 4 | 56,393 QPS | 111,175 QPS |
+| 16M | 1 | 2,589 QPS | 3,259 QPS |
+| 16M | 4 | 6,351 QPS | 10,373 QPS |
+| 16M | 16 | 7,068 QPS | 23,787 QPS |
+| 16M | 64 | 6,711 QPS | 29,528 QPS |
 
-Past 4 to 16 cores the per-search host work (one query upload and one thread per core, then
-the merge) dominates, so more cores stop helping.
+Four host threads drive the cores (`FAISS_NEURON_SEARCH_WORKERS`). Each queues one kernel
+launch per segment on its cores, then collects the results. At 16M vectors and 16 or more
+cores, the host cost of those launches (about 0.13 ms each) limits throughput.
 
 ## How it works
 
