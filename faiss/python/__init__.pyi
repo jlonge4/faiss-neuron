@@ -4631,6 +4631,7 @@ class NeuronIndexFlat:
     metric_type: int
     is_trained: bool
     verbose: bool
+    n_rechecked: int
     def __init__(
         self,
         res: StandardNeuronResources,
@@ -4644,6 +4645,7 @@ class NeuronIndexFlat:
     def train(self, x: npt.NDArray[np.float32]) -> None: ...
     def reset(self) -> None: ...
     def add(self, x: npt.NDArray[np.float32]) -> None: ...
+    def add_with_ids(self, x: npt.NDArray[np.float32], ids: npt.NDArray[np.int64]) -> None: ...
     def search(
         self,
         x: npt.NDArray[np.float32],
@@ -4674,19 +4676,61 @@ class NeuronIndexFlatIP(NeuronIndexFlat):
         config: NeuronIndexFlatConfig | None = None,
     ) -> None: ...
 
+class NeuronIndexIVFFlatConfig(NeuronIndexConfig):
+    quantizer_storage_dtype: str
+    slots_per_call: int
+
+class NeuronIndexIVFFlat:
+    d: int
+    nlist: int
+    nprobe: int
+    ntotal: int
+    metric_type: int
+    is_trained: bool
+    verbose: bool
+    cp: ClusteringParameters
+    def __init__(
+        self,
+        res: StandardNeuronResources,
+        d_or_index: int | IndexIVFFlat,
+        nlist: int | None = None,
+        metric: int = ...,
+        config: NeuronIndexIVFFlatConfig | None = None,
+    ) -> None: ...
+    def getDevice(self) -> int: ...
+    def getResources(self) -> StandardNeuronResources: ...
+    def get_list_size(self, list_no: int) -> int: ...
+    def train(self, x: npt.NDArray[np.float32]) -> None: ...
+    def reset(self) -> None: ...
+    def add(self, x: npt.NDArray[np.float32]) -> None: ...
+    def add_with_ids(self, x: npt.NDArray[np.float32], ids: npt.NDArray[np.int64]) -> None: ...
+    def search(
+        self,
+        x: npt.NDArray[np.float32],
+        k: int,
+        *,
+        params: SearchParameters | None = None,
+        D: npt.NDArray[np.float32] | None = None,
+        I: npt.NDArray[np.int64] | None = None,
+    ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.int64]]: ...
+    def copyFrom(self, index: IndexIVFFlat) -> None: ...
+    def copyTo(self, index: IndexIVFFlat) -> None: ...
+
 def index_cpu_to_neuron(
     provider: StandardNeuronResources,
     device: int,
     index: Index,
     options: NeuronClonerOptions | None = None,
-) -> NeuronIndexFlat: ...
+) -> NeuronIndexFlat | NeuronIndexIVFFlat: ...
 def index_cpu_to_all_neurons(
     index: Index,
     co: NeuronClonerOptions | None = None,
     ncores: int = -1,
     provider: StandardNeuronResources | None = None,
 ) -> NeuronIndexFlat: ...
-def index_neuron_to_cpu(neuron_index: NeuronIndexFlat) -> IndexFlat: ...
+def index_neuron_to_cpu(
+    neuron_index: NeuronIndexFlat | NeuronIndexIVFFlat,
+) -> IndexFlat | IndexIVFFlat: ...
 def knn_neuron(
     res: StandardNeuronResources,
     xq: npt.NDArray[np.float32],

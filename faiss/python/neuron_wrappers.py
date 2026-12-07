@@ -36,7 +36,6 @@ torch-neuronx compiles the kernel once per shape and caches it.
 import os
 
 import numpy as np
-
 from faiss.loader import *
 
 ###########################################
@@ -66,7 +65,7 @@ def _div_ceil(n, d):
 
 def _nki_available():
     try:
-        import nki  # noqa: F401
+        import nki
         import nki.isa  # noqa: F401
     except ImportError:
         return False
@@ -89,8 +88,9 @@ def get_num_neuron_cores():
     try:
         import torch
         import torch_neuronx  # noqa: F401
-        return int(torch.neuron.device_count())
-    except Exception:
+        # torch_neuronx registers torch.neuron at import time.
+        return int(torch.neuron.device_count())  # ty: ignore[missing-attribute]
+    except (ImportError, OSError, RuntimeError, AttributeError):
         return 0
 
 
@@ -180,6 +180,31 @@ class StandardNeuronResources:
             return launched
         vals, ids = launched
         return _join_programs(vals.cpu().numpy(), ids.cpu().numpy(), Q, seg, G, k8)
+
+    def _ivf_launch(self, q, db, slot_col, slot_q, k8):
+        """Start ivf_scan_kernel. On the neuron backend q and db are device
+        tensors and the result stays on the device until _ivf_finish."""
+        if self.backend == "emulate":
+            from faiss.neuron_emulate import ivf_scan_emulated
+            return ivf_scan_emulated(q, db, slot_col, slot_q, k8=k8)
+        if self.backend == "simulate":
+            import nki
+            from faiss.neuron_kernels import ivf_scan_kernel
+            if getattr(self, "_ivf_simulated", None) is None:
+                self._ivf_simulated = nki.simulate(ivf_scan_kernel)
+            v, i = self._ivf_simulated(q, db, slot_col, slot_q, k8=k8)
+            return np.asarray(v), np.asarray(i)
+        import torch
+        from faiss.neuron_kernels import ivf_scan_kernel
+        dev = db.device
+        return ivf_scan_kernel(q, db, torch.from_numpy(slot_col).to(dev),
+                               torch.from_numpy(slot_q).to(dev), k8=k8)
+
+    def _ivf_finish(self, launched):
+        vals, ids = launched
+        if self.backend == "neuron":
+            return vals.cpu().numpy(), ids.cpu().numpy()
+        return vals, ids
 
     def _pool(self, n):
         """Thread pool with n workers, kept across searches."""
@@ -277,7 +302,7 @@ class NeuronIndexFlat:
         if isinstance(d_or_index, Index):
             cpu_index = downcast_index(d_or_index)
             if not isinstance(cpu_index, IndexFlat):
-                raise RuntimeError("NeuronIndexFlat can only copy an IndexFlat")
+                raise RuntimeError("NeuronIndexFlat can only copy an IndexFlat")  # noqa: TRY004 (faiss raises RuntimeError)
             d = cpu_index.d
             if metric is None:
                 metric = cpu_index.metric_type
@@ -579,7 +604,7 @@ class NeuronIndexFlat:
 
 def _merge_candidates(vals, ids, k):
     """Top k of per-segment candidates -> (scores, ids, valid)."""
-    nq, M = vals.shape
+    _, M = vals.shape
     kk = min(k, M)
     top = np.argpartition(-vals, kk - 1, axis=1)[:, :kk]
     top_v = np.take_along_axis(vals, top, axis=1)
@@ -611,10 +636,16 @@ class NeuronIndexFlatIP(NeuronIndexFlat):
 def index_cpu_to_neuron(provider, device, index, options=None):
     """Copy a CPU index to a Neuron device (analog of index_cpu_to_gpu)."""
     index = downcast_index(index)
+    if isinstance(index, IndexIVFFlat):
+        config = NeuronIndexIVFFlatConfig()
+        config.device = device
+        if options is not None:
+            config.storage_dtype = options.storage_dtype
+        return NeuronIndexIVFFlat(provider, index, config=config)
     if not isinstance(index, IndexFlat):
-        raise RuntimeError(
+        raise RuntimeError(  # noqa: TRY004 (faiss raises RuntimeError)
             f"{type(index).__name__} is not implemented on Neuron "
-            "(supported: IndexFlat, IndexFlatL2, IndexFlatIP)")
+            "(supported: IndexFlat, IndexFlatL2, IndexFlatIP, IndexIVFFlat)")
     config = NeuronIndexFlatConfig()
     config.device = device
     if options is not None:
@@ -632,7 +663,7 @@ def index_cpu_to_all_neurons(index, co=None, ncores=-1, provider=None):
         ncores = max(1, get_num_neuron_cores())
     index = downcast_index(index)
     if not isinstance(index, IndexFlat):
-        raise RuntimeError(
+        raise RuntimeError(  # noqa: TRY004 (faiss raises RuntimeError)
             f"{type(index).__name__} is not implemented on Neuron "
             "(supported: IndexFlat, IndexFlatL2, IndexFlatIP)")
     config = NeuronIndexFlatConfig()
@@ -649,6 +680,11 @@ def index_neuron_to_cpu(neuron_index):
         index = IndexFlat(neuron_index.d, neuron_index.metric_type)
         neuron_index.copyTo(index)
         return index
+    if isinstance(neuron_index, NeuronIndexIVFFlat):
+        index = IndexIVFFlat(IndexFlat(neuron_index.d, neuron_index.metric_type),
+                             neuron_index.d, neuron_index.nlist, neuron_index.metric_type)
+        neuron_index.copyTo(index)
+        return index
     raise RuntimeError(f"{type(neuron_index).__name__} is not a Neuron index")
 
 
@@ -660,3 +696,405 @@ def knn_neuron(res, xq, xb, k, D=None, I=None, metric=METRIC_L2, device=0):
     index = NeuronIndexFlat(res, xb.shape[1], metric, config)
     index.add(xb)
     return index.search(xq, k, D=D, I=I)
+
+
+###########################################
+# IVF-Flat
+###########################################
+
+class NeuronIndexIVFFlatConfig(NeuronIndexConfig):
+    def __init__(self):
+        NeuronIndexConfig.__init__(self)
+        self.quantizer_storage_dtype = "float32"  # coarse centroids
+        self.slots_per_call = 256    # list blocks (x up to 128 queries) per kernel launch
+
+
+_IVF_SLOT_BUCKETS = (32,)   # smaller launch size, besides config.slots_per_call
+
+
+class NeuronIndexIVFFlat:
+    """Inverted-file index with exact per-list scans on a NeuronCore
+    (analog of GpuIndexIVFFlat).
+
+    NeuronIndexIVFFlat(res, d, nlist, metric=METRIC_L2, config=None)
+    NeuronIndexIVFFlat(res, cpu_index_ivf_flat, config=None)   # copies it
+
+    Search assigns each query to its nprobe nearest centroids with the flat
+    kernel, then ivf_scan_kernel scans the probed lists. Lists are stored in
+    blocks of IVF_BLOCK vectors; each kernel slot scans one block for up to
+    128 of the queries that probe it. Results match IndexIVFFlat with the
+    same centroids and probes (exactly with float32 storage).
+    """
+
+    def __init__(self, res, d_or_index, nlist=None, metric=METRIC_L2, config=None):
+        from faiss.neuron_kernels import IVF_BLOCK
+        if config is None:
+            config = NeuronIndexIVFFlatConfig()
+        if config.storage_dtype == "bfloat16":
+            import ml_dtypes
+            self._dtype = np.dtype(ml_dtypes.bfloat16)
+        elif config.storage_dtype == "float32":
+            self._dtype = np.dtype(np.float32)
+        else:
+            raise ValueError("storage_dtype must be 'bfloat16' or 'float32'")
+        if config.devices and len(config.devices) > 1:
+            raise RuntimeError("NeuronIndexIVFFlat runs on one NeuronCore; set config.device")
+        if config.slots_per_call % 2 or config.slots_per_call < 2:
+            raise ValueError("slots_per_call must be an even number >= 2")
+        self._res = res
+        self._config = config
+        self._block = IVF_BLOCK
+        self.verbose = False
+        self.cp = ClusteringParameters()
+        cpu_index = None
+        if isinstance(d_or_index, Index):
+            cpu_index = downcast_index(d_or_index)
+            if not isinstance(cpu_index, IndexIVFFlat):
+                raise RuntimeError("NeuronIndexIVFFlat can only copy an IndexIVFFlat")  # noqa: TRY004 (faiss raises RuntimeError)
+            d, nlist, metric = cpu_index.d, cpu_index.nlist, cpu_index.metric_type
+        else:
+            d = int(d_or_index)
+            if nlist is None:
+                raise ValueError("nlist is required")
+        if metric not in (METRIC_L2, METRIC_INNER_PRODUCT):
+            raise RuntimeError("NeuronIndexIVFFlat supports METRIC_L2 and METRIC_INNER_PRODUCT")
+        self.d = d
+        self.nlist = int(nlist)
+        self.metric_type = metric
+        self.nprobe = 1
+        self.is_trained = False
+        self._centroids = None
+        self._quantizer = None
+        self.reset()
+        if cpu_index is not None:
+            self.copyFrom(cpu_index)
+
+    # -- helpers ------------------------------------------------------------
+
+    def _new_quantizer(self):
+        """Flat index over the centroids, on the same NeuronCore."""
+        qc = NeuronIndexFlatConfig()
+        qc.device = self._config.device
+        qc.storage_dtype = self._config.quantizer_storage_dtype
+        qc.chunk_w = 512
+        qc.segment = min(262144, _div_ceil(self.nlist, 1024) * 1024)
+        return NeuronIndexFlat(self._res, self.d, self.metric_type, qc)
+
+    def _set_centroids(self, c):
+        c = np.ascontiguousarray(c, dtype="float32")
+        assert c.shape == (self.nlist, self.d)
+        self._centroids = c
+        self._quantizer = self._new_quantizer()
+        self._quantizer.add(c)
+        self.is_trained = True
+
+    def getDevice(self):
+        return self._config.device
+
+    def getResources(self):
+        return self._res
+
+    def get_list_size(self, list_no):
+        return int(np.count_nonzero(self._list_of == list_no))
+
+    # -- training -------------------------------------------------------------
+
+    def train(self, x):
+        """k-means on the NeuronCore (Lloyd iterations, same defaults and empty
+        cluster handling as faiss.Clustering); assignment uses the flat kernel."""
+        x = np.ascontiguousarray(x, dtype="float32")
+        n, d = x.shape
+        assert d == self.d
+        k = self.nlist
+        cp = self.cp
+        if n < k:
+            raise RuntimeError(f"need at least nlist={k} training points, got {n}")
+        rng = np.random.RandomState(cp.seed)
+        if n > k * cp.max_points_per_centroid:
+            x = x[np.sort(rng.choice(n, k * cp.max_points_per_centroid, replace=False))]
+            n = len(x)
+        c = x[rng.choice(n, k, replace=False)].copy()
+        assigner = self._new_quantizer()
+        for _ in range(cp.niter):
+            assigner.reset()
+            assigner.add(c)
+            assign = assigner.search(x, 1)[1][:, 0]
+            c = _kmeans_update(x, assign, k, c, rng)
+            if cp.spherical:
+                c /= np.maximum(np.linalg.norm(c, axis=1, keepdims=True), 1e-20)
+        self._set_centroids(c)
+
+    # -- add ------------------------------------------------------------------
+
+    def reset(self):
+        self.ntotal = 0
+        self._x = np.zeros((0, self.d), dtype=self._dtype)
+        self._ids = np.zeros(0, dtype="int64")
+        self._list_of = np.zeros(0, dtype="int64")
+        self._layout = None
+        self._dev = None
+
+    def _append(self, x, ids, lists):
+        self._x = np.concatenate([self._x, x.astype(self._dtype)])
+        self._ids = np.concatenate([self._ids, np.asarray(ids, dtype="int64")])
+        self._list_of = np.concatenate([self._list_of, np.asarray(lists, dtype="int64")])
+        self.ntotal = len(self._ids)
+        self._layout = None
+
+    def add_with_ids(self, x, ids):
+        if not self.is_trained:
+            raise RuntimeError("NeuronIndexIVFFlat is not trained")
+        x = np.ascontiguousarray(x, dtype="float32")
+        assert x.shape[1] == self.d and len(ids) == len(x)
+        if len(x) == 0:
+            return
+        assert self._quantizer is not None
+        lists = self._quantizer.search(x, 1)[1][:, 0]
+        self._append(x, ids, lists)
+
+    def add(self, x):
+        self.add_with_ids(x, np.arange(self.ntotal, self.ntotal + len(x)))
+
+    def _build(self):
+        """Lay the lists out in blocks of IVF_BLOCK columns ([d + 2, n_cols],
+        plus one all-padding block) and copy them to the device."""
+        if self._layout is not None:
+            return self._layout
+        W, d = self._block, self.d
+        sizes = np.bincount(self._list_of, minlength=self.nlist)
+        nblk = (sizes + W - 1) // W
+        blk_start = np.concatenate([[0], np.cumsum(nblk)[:-1]]).astype("int64")
+        pad_block = int(nblk.sum())
+        n_cols = (pad_block + 1) * W
+        order = np.argsort(self._list_of, kind="stable")
+        lists = self._list_of[order]
+        list_first = np.concatenate([[0], np.cumsum(sizes)[:-1]])
+        col = blk_start[lists] * W + (np.arange(len(order)) - list_first[lists])
+        xs = self._x[order]
+        if self.metric_type == METRIC_L2:
+            xf = xs.astype("float32")
+            bias = -np.einsum("ij,ij->i", xf, xf)
+        else:
+            bias = np.zeros(len(xs), dtype="float32")
+        hi = bias.astype(self._dtype)
+        lo = (bias - hi.astype("float32")).astype(self._dtype)
+        db_t = np.zeros((d + 2, n_cols), dtype=self._dtype)
+        db_t[d, :] = _PAD_BIAS
+        db_t[:d, col] = xs.T
+        db_t[d, col] = hi
+        db_t[d + 1, col] = lo
+        col_ids = np.full(n_cols, -1, dtype="int64")
+        col_ids[col] = self._ids[order]
+        if self._res.backend == "neuron":
+            self._dev = None
+            self._dev = self._res._upload(db_t, self._config.device)
+        else:
+            self._dev = db_t
+        self._layout = (nblk, blk_start, pad_block, col_ids)
+        return self._layout
+
+    # -- search ---------------------------------------------------------------
+
+    def _plan(self, probes, nblk, blk_start):
+        """(query, block) pairs -> slots of up to 128 queries on one block.
+
+        Returns slot_block [n_slots], slot_q [n_slots * 128] (pad rows = query 0),
+        and for each pair: its query, block and slot row."""
+        nq, nprobe = probes.shape
+        qi = np.repeat(np.arange(nq), nprobe)
+        li = probes.ravel()
+        keep = li >= 0
+        qi, li = qi[keep], li[keep]
+        cnt = nblk[li]
+        keep = cnt > 0
+        qi, li, cnt = qi[keep], li[keep], cnt[keep]
+        tot = int(cnt.sum())
+        first = np.repeat(np.cumsum(cnt) - cnt, cnt)
+        blk = np.repeat(blk_start[li], cnt) + (np.arange(tot) - first)
+        qi = np.repeat(qi, cnt)
+        o = np.argsort(blk, kind="stable")
+        blk, qi = blk[o], qi[o]
+        ublk, gfirst, gcnt = np.unique(blk, return_index=True, return_counts=True)
+        rank = np.arange(tot) - np.repeat(gfirst, gcnt)
+        nslot_g = (gcnt + 127) // 128
+        slot_base = np.concatenate([[0], np.cumsum(nslot_g)[:-1]]).astype("int64")
+        pair_slot = np.repeat(slot_base, gcnt) + rank // 128
+        pair_row = pair_slot * 128 + rank % 128
+        n_slots = int(nslot_g.sum())
+        slot_block = np.repeat(ublk, nslot_g)
+        slot_q = np.zeros(n_slots * 128, dtype="int32")
+        slot_q[pair_row] = qi
+        return slot_block, slot_q, qi, blk, pair_row
+
+    def _search_batch(self, x, k, k8, nprobe, bucket):
+        nblk, blk_start, pad_block, col_ids = self._build()
+        n, d = x.shape
+        W = self._block
+        assert self._quantizer is not None and self._dev is not None
+        probes = self._quantizer.search(x, nprobe)[1]
+        alpha = 2.0 if self.metric_type == METRIC_L2 else 1.0
+        q = np.zeros((bucket, d + 2), dtype="float32")
+        q[:n, :d] = alpha * x
+        q[:, d:] = 1.0
+        q = np.ascontiguousarray(q.astype(self._dtype))
+        slot_block, slot_q, p_q, p_blk, p_row = self._plan(probes, nblk, blk_start)
+        res = self._res
+        if res.backend == "neuron":
+            q_in = _to_torch(q).to(self._dev.device)
+        else:
+            q_in = q
+        # Launch in chunks of slots_per_call (or 32 for small plans), padded
+        # with the all-padding block.
+        launches = []
+        n_slots = len(slot_block)
+        s0 = 0
+        while s0 < n_slots:
+            left = n_slots - s0
+            size = next((b for b in sorted(_IVF_SLOT_BUCKETS) if b >= left and b < self._config.slots_per_call),
+                        self._config.slots_per_call)
+            m = min(size, left)
+            sc = np.full((size, 1), pad_block * W, dtype="int32")
+            sc[:m, 0] = slot_block[s0:s0 + m] * W
+            sq = np.zeros((size * 128, 1), dtype="int32")
+            sq[:m * 128, 0] = slot_q[s0 * 128:(s0 + m) * 128]
+            launches.append(res._ivf_launch(q_in, self._dev, sc, sq, k8))
+            s0 += m
+        vals = np.empty((n_slots * 128, k8), dtype="float32")
+        cols = np.empty((n_slots * 128, k8), dtype="int64")
+        s0 = 0
+        for l in launches:
+            v, c = res._ivf_finish(l)
+            m = min(len(v), (n_slots - s0) * 128)
+            vals[s0 * 128:s0 * 128 + m] = v[:m]
+            cols[s0 * 128:s0 * 128 + m] = c[:m]
+            s0 += m // 128
+        # Per query, its pairs' candidates side by side, then the top k.
+        pv = vals[p_row]
+        pi = col_ids[p_blk[:, None] * W + cols[p_row]]
+        o = np.argsort(p_q, kind="stable")
+        p_q, pv, pi = p_q[o], pv[o], pi[o]
+        per_q = np.bincount(p_q, minlength=n)
+        width = max(1, int(per_q.max()) if len(per_q) else 1)
+        rank = np.arange(len(p_q)) - np.repeat(np.cumsum(per_q) - per_q, per_q)
+        M = np.full((n, width, k8), _PAD_BIAS, dtype="float32")
+        Mi = np.full((n, width, k8), -1, dtype="int64")
+        M[p_q, rank] = pv
+        Mi[p_q, rank] = pi
+        return _merge_candidates(M.reshape(n, -1), Mi.reshape(n, -1), k)
+
+    def search(self, x, k, *, params=None, D=None, I=None):
+        if params is not None:
+            raise RuntimeError("search params not supported for NeuronIndexIVFFlat; set nprobe")
+        if not self.is_trained:
+            raise RuntimeError("NeuronIndexIVFFlat is not trained")
+        x = np.ascontiguousarray(x, dtype="float32")
+        n, d = x.shape
+        assert d == self.d
+        assert k > 0
+        missing = _FLT_MAX if self.metric_type == METRIC_L2 else -_FLT_MAX
+        Dout = np.full((n, k), missing, dtype="float32")
+        Iout = np.full((n, k), -1, dtype="int64")
+        k8 = _div_ceil(k, 8) * 8
+        if k8 > self._block:
+            raise RuntimeError(f"k={k} is larger than {self._block}")
+        nprobe = max(1, min(self.nprobe, self.nlist))
+        if self.ntotal > 0 and n > 0:
+            buckets = _query_buckets(_MAX_QUERY_BATCH)
+            for i0 in range(0, n, _MAX_QUERY_BATCH):
+                xb = x[i0:i0 + _MAX_QUERY_BATCH]
+                bucket = next(b for b in buckets if b >= len(xb))
+                S, Ires, valid = self._search_batch(xb, k, k8, nprobe, bucket)
+                if self.metric_type == METRIC_L2:
+                    qr = xb.astype(self._dtype).astype("float32")
+                    Dres = np.maximum(np.einsum("ij,ij->i", qr, qr)[:, None] - S, 0)
+                else:
+                    Dres = S
+                Dout[i0:i0 + len(xb)][valid] = Dres[valid]
+                Iout[i0:i0 + len(xb)][valid] = Ires[valid]
+        if D is None:
+            D = Dout
+        else:
+            D[:] = Dout
+        if I is None:
+            I = Iout
+        else:
+            I[:] = Iout
+        return D, I
+
+    def range_search(self, x, thresh, *, params=None):
+        raise RuntimeError("range_search not implemented for NeuronIndexIVFFlat")
+
+    # -- copies ---------------------------------------------------------------
+
+    def copyFrom(self, index):
+        index = downcast_index(index)
+        assert isinstance(index, IndexIVFFlat)
+        assert index.d == self.d and index.nlist == self.nlist
+        self.metric_type = index.metric_type
+        self.nprobe = index.nprobe
+        self.reset()
+        if not index.is_trained:
+            self.is_trained = False
+            return
+        self._set_centroids(index.quantizer.reconstruct_n(0, self.nlist))
+        invlists = index.invlists
+        xs, ids, lists = [], [], []
+        for l in range(self.nlist):
+            m = invlists.list_size(l)
+            if m == 0:
+                continue
+            codes = rev_swig_ptr(invlists.get_codes(l), m * self.d * 4)
+            xs.append(np.frombuffer(codes, dtype="float32").reshape(m, self.d).copy())
+            ids.append(rev_swig_ptr(invlists.get_ids(l), m).copy())
+            lists.append(np.full(m, l, dtype="int64"))
+        if xs:
+            self._append(np.concatenate(xs), np.concatenate(ids), np.concatenate(lists))
+
+    def copyTo(self, index):
+        index = downcast_index(index)
+        assert isinstance(index, IndexIVFFlat)
+        assert index.d == self.d and index.nlist == self.nlist
+        index.reset()
+        index.quantizer.reset()
+        index.nprobe = self.nprobe
+        if not self.is_trained:
+            return
+        index.quantizer.add(self._centroids)
+        index.is_trained = True
+        xf = np.ascontiguousarray(self._x.astype("float32"))
+        for l in range(self.nlist):
+            sel = np.flatnonzero(self._list_of == l)
+            if len(sel) == 0:
+                continue
+            codes = np.ascontiguousarray(xf[sel]).view("uint8")
+            ids = np.ascontiguousarray(self._ids[sel])
+            index.invlists.add_entries(l, len(sel), swig_ptr(ids), swig_ptr(codes))
+        index.ntotal = self.ntotal
+
+
+def _kmeans_update(x, assign, k, c_old, rng):
+    """New centroids = cluster means; empty clusters are split off large ones
+    as in faiss.Clustering (split_clusters)."""
+    d = x.shape[1]
+    order = np.argsort(assign, kind="stable")
+    counts = np.bincount(assign, minlength=k)
+    nz = np.flatnonzero(counts)
+    starts = np.concatenate([[0], np.cumsum(counts[nz])[:-1]])
+    c = c_old.copy()
+    c[nz] = np.add.reduceat(x[order].astype("float64"), starts, axis=0) / counts[nz, None]
+    n = len(x)
+    eps = 1.0 / 1024
+    for ci in np.flatnonzero(counts == 0):
+        # Walk the clusters, taking each with probability (size - 1) / (n - k).
+        cj = 0
+        while True:
+            if counts[cj] > 1 and rng.rand() < (counts[cj] - 1.0) / max(n - k, 1):
+                break
+            cj = (cj + 1) % k
+        c[ci] = c[cj]
+        sign = np.where(np.arange(d) % 2 == 0, 1.0, -1.0)
+        c[ci] = c[ci] * (1 + sign * eps)
+        c[cj] = c[cj] * (1 - sign * eps)
+        counts[ci] = counts[cj] // 2
+        counts[cj] -= counts[ci]
+    return c.astype("float32")

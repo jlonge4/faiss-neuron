@@ -13,13 +13,13 @@ import os
 import unittest
 
 import numpy as np
-
-import faiss
 from common_faiss_tests import get_dataset_2
 from faiss.neuron_emulate import flash_topk_emulated
 
+import faiss
+
 try:
-    import nki  # noqa: F401
+    import nki
     import nki.isa  # noqa: F401
     HAVE_NKI = True
 except ImportError:
@@ -63,7 +63,7 @@ def run_recheck(tc, backend):
     # Most queries needed the recheck, so the next searches skip the reduced
     # per-chunk selection (no second pass) and stay exact.
     n0 = index.n_rechecked
-    tc.assertGreater(index._exact_batches, 0)
+    tc.assertGreater(index._exact_batches, 0)  # ty: ignore[missing-attribute] (test reads internals)
     np.testing.assert_array_equal(index.search(xq, k)[1], Iref)
     tc.assertEqual(index.n_rechecked, n0)
 
@@ -125,7 +125,7 @@ class TestNeuronIndexFlat(unittest.TestCase):
             if metric == faiss.METRIC_L2:
                 # Distances are exact for the stored (rounded) vectors.
                 xr = index.reconstruct_n(0, nb)
-                qr = xq.astype(index._dtype).astype("float32")
+                qr = xq.astype(index._dtype).astype("float32")  # ty: ignore[missing-attribute] (test reads internals)
                 Dstored = ((qr[:, None, :] - xr[I]) ** 2).sum(-1)
                 np.testing.assert_allclose(D, Dstored, rtol=1e-3, atol=1e-2)
 
@@ -173,7 +173,7 @@ class TestNeuronIndexFlat(unittest.TestCase):
     def test_empty(self):
         res = faiss.StandardNeuronResources(BACKEND)
         index = faiss.NeuronIndexFlatIP(res, 8)
-        D, I = index.search(np.zeros((2, 8), dtype="float32"), 3)
+        _D, I = index.search(np.zeros((2, 8), dtype="float32"), 3)
         self.assertTrue((I == -1).all())
 
     def test_add_with_ids_raises(self):
@@ -190,14 +190,14 @@ class TestNeuronCloner(unittest.TestCase):
         _, xb, xq = get_dataset_2(d, 0, nb, nq)
         cpu = faiss.IndexFlat(d, metric)
         cpu.add(xb)
-        Dref, Iref = cpu.search(xq, k)
+        _Dref, Iref = cpu.search(xq, k)
 
         res = faiss.StandardNeuronResources(BACKEND)
         co = faiss.NeuronClonerOptions()
         co.storage_dtype = "float32"
         neu = faiss.index_cpu_to_neuron(res, 0, cpu, co)
         self.assertEqual(neu.metric_type, metric)
-        D, I = neu.search(xq, k)
+        _D, I = neu.search(xq, k)
         np.testing.assert_array_equal(I, Iref)
 
         back = faiss.index_neuron_to_cpu(neu)
@@ -224,7 +224,7 @@ class TestNeuronCloner(unittest.TestCase):
         config.devices = list(range(ncores))
         index = faiss.NeuronIndexFlatL2(res, 32, config)
         index.add(xb)
-        self.assertEqual(len({s.device for s in index._segments}), min(ncores, 3))
+        self.assertEqual(len({s.device for s in index._segments}), min(ncores, 3))  # ty: ignore[missing-attribute] (test reads internals)
         ref = faiss.IndexFlatL2(32)
         ref.add(xb)
         np.testing.assert_array_equal(index.search(xq, 10)[1], ref.search(xq, 10)[1])
@@ -232,9 +232,140 @@ class TestNeuronCloner(unittest.TestCase):
     def test_knn_neuron(self):
         _, xb, xq = get_dataset_2(32, 0, 1000, 10)
         res = faiss.StandardNeuronResources(BACKEND)
-        D, I = faiss.knn_neuron(res, xq, xb, 5)
-        Dref, Iref = faiss.knn(xq, xb, 5)
+        _D, I = faiss.knn_neuron(res, xq, xb, 5)
+        _Dref, Iref = faiss.knn(xq, xb, 5)
         self.assertGreater(recall(I, Iref), 0.95)
+
+
+def make_ivf(metric, d=32, nb=20000, nlist=16, seed=0):
+    """CPU IndexIVFFlat with lists of about 1250 vectors (3 blocks each)."""
+    _, xb, xq = get_dataset_2(d, 0, nb, 300)
+    cpu = faiss.IndexIVFFlat(faiss.IndexFlat(d, metric), d, nlist, metric)
+    cpu.cp.seed = seed
+    cpu.train(xb)
+    cpu.add(xb)
+    return cpu, xb, xq
+
+
+def ivf_config(storage_dtype="float32"):
+    config = faiss.NeuronIndexIVFFlatConfig()
+    config.storage_dtype = storage_dtype
+    return config
+
+
+class TestNeuronIVFFlat(unittest.TestCase):
+
+    def do_exact(self, metric, nprobe=4, k=10, nq=300):
+        cpu, _xb, xq = make_ivf(metric)
+        xq = xq[:nq]
+        res = faiss.StandardNeuronResources(BACKEND)
+        index = faiss.NeuronIndexIVFFlat(res, cpu, config=ivf_config())
+        index.nprobe = cpu.nprobe = nprobe
+        D, I = index.search(xq, k)
+        # Same probes on the CPU index: identical results.
+        Dq, Iq = cpu.quantizer.search(xq, nprobe)
+        Dp, Ip = cpu.search_preassigned(xq, k, Iq, Dq)
+        np.testing.assert_array_equal(I, Ip)
+        np.testing.assert_allclose(D, Dp, rtol=1e-4, atol=1e-3)
+        # End to end the probes agree too (no near-ties in this data).
+        np.testing.assert_array_equal(I, cpu.search(xq, k)[1])
+
+    def test_L2(self):
+        self.do_exact(faiss.METRIC_L2)
+
+    def test_IP(self):
+        self.do_exact(faiss.METRIC_INNER_PRODUCT)
+
+    def test_k_over_8_many_probes(self):
+        self.do_exact(faiss.METRIC_L2, nprobe=9, k=20)
+
+    def test_few_queries(self):
+        self.do_exact(faiss.METRIC_L2, nq=3)
+
+    def test_bf16(self):
+        cpu, _xb, xq = make_ivf(faiss.METRIC_L2)
+        res = faiss.StandardNeuronResources(BACKEND)
+        index = faiss.NeuronIndexIVFFlat(res, cpu, config=ivf_config("bfloat16"))
+        index.nprobe = cpu.nprobe = 4
+        self.assertGreater(recall(index.search(xq, 10)[1], cpu.search(xq, 10)[1]), 0.95)
+
+    def test_train_add_all_probes(self):
+        # Trained and filled on the NeuronCore; with nprobe = nlist the search
+        # is exhaustive, so it must equal brute force.
+        d, nlist = 32, 16
+        _, xb, xq = get_dataset_2(d, 0, 6000, 50)
+        res = faiss.StandardNeuronResources(BACKEND)
+        index = faiss.NeuronIndexIVFFlat(res, d, nlist, faiss.METRIC_L2, ivf_config())
+        index.train(xb)
+        self.assertTrue(index.is_trained)
+        index.add(xb[:2500])
+        index.add(xb[2500:])
+        self.assertEqual(index.ntotal, 6000)
+        self.assertEqual(sum(index.get_list_size(l) for l in range(nlist)), 6000)
+        index.nprobe = nlist
+        ref = faiss.IndexFlatL2(d)
+        ref.add(xb)
+        np.testing.assert_array_equal(index.search(xq, 10)[1], ref.search(xq, 10)[1])
+
+    def test_kmeans_quality(self):
+        d, nlist = 32, 64
+        _, xb, _ = get_dataset_2(d, 0, 20000, 1)
+        res = faiss.StandardNeuronResources(BACKEND)
+        index = faiss.NeuronIndexIVFFlat(res, d, nlist, faiss.METRIC_L2, ivf_config())
+        index.train(xb)
+        km = faiss.Kmeans(d, nlist, niter=index.cp.niter, seed=1234)
+        km.train(xb)
+
+        def objective(c):
+            return faiss.knn(xb, c, 1)[0].sum()
+        self.assertLess(objective(index._centroids), 1.03 * objective(km.centroids))  # ty: ignore[missing-attribute] (test reads internals)
+
+    def test_add_with_ids_and_copy_to_cpu(self):
+        cpu, xb, xq = make_ivf(faiss.METRIC_L2, nb=3000)
+        res = faiss.StandardNeuronResources(BACKEND)
+        index = faiss.NeuronIndexIVFFlat(res, 32, 16, faiss.METRIC_L2, ivf_config())
+        index.copyFrom(cpu)
+        index.reset()
+        ids = np.arange(3000) * 7 + 5
+        index.add_with_ids(xb, ids)
+        index.nprobe = 16
+        I = index.search(xq, 5)[1]
+        self.assertTrue(np.isin(I, ids).all())
+        back = faiss.index_neuron_to_cpu(index)
+        assert isinstance(back, faiss.IndexIVFFlat)
+        self.assertEqual(back.ntotal, 3000)
+        back.nprobe = 16
+        np.testing.assert_array_equal(back.search(xq, 5)[1], I)
+
+    def test_cloner(self):
+        cpu, _xb, xq = make_ivf(faiss.METRIC_INNER_PRODUCT, nb=3000)
+        cpu.nprobe = 3
+        res = faiss.StandardNeuronResources(BACKEND)
+        co = faiss.NeuronClonerOptions()
+        co.storage_dtype = "float32"
+        index = faiss.index_cpu_to_neuron(res, 0, cpu, co)
+        assert isinstance(index, faiss.NeuronIndexIVFFlat)
+        self.assertEqual(index.nprobe, 3)
+        np.testing.assert_array_equal(index.search(xq, 10)[1], cpu.search(xq, 10)[1])
+
+    def test_fewer_results_than_k(self):
+        cpu, _xb, xq = make_ivf(faiss.METRIC_L2, nb=200, nlist=16)
+        res = faiss.StandardNeuronResources(BACKEND)
+        index = faiss.NeuronIndexIVFFlat(res, cpu, config=ivf_config())
+        index.nprobe = cpu.nprobe = 1
+        _D, I = index.search(xq, 50)
+        _Dc, Ic = cpu.search(xq, 50)
+        np.testing.assert_array_equal(I, Ic)
+        self.assertTrue((I == -1).any())
+
+    def test_empty_and_untrained(self):
+        res = faiss.StandardNeuronResources(BACKEND)
+        index = faiss.NeuronIndexIVFFlat(res, 8, 4, faiss.METRIC_L2, ivf_config())
+        with self.assertRaises(RuntimeError):
+            index.search(np.zeros((2, 8), dtype="float32"), 3)
+        index.train(np.random.RandomState(0).rand(100, 8).astype("float32"))
+        I = index.search(np.zeros((2, 8), dtype="float32"), 3)[1]
+        self.assertTrue((I == -1).all())
 
 
 @unittest.skipUnless(HAVE_NKI or REQUIRE_NKI, "nki not installed")
@@ -250,7 +381,7 @@ class TestNeuronSimulator(unittest.TestCase):
         config.segments_per_call = 4   # one launch scans all three segments
         index = faiss.NeuronIndexFlat(res, d, metric, config)
         index.add(xb)
-        D, I = index.search(xq, k)
+        _D, I = index.search(xq, k)
         ref = faiss.IndexFlat(d, metric)
         ref.add(xb)
         self.assertGreater(recall(I, ref.search(xq, k)[1]), 0.95)
@@ -263,6 +394,14 @@ class TestNeuronSimulator(unittest.TestCase):
 
     def test_recheck(self):
         run_recheck(self, "simulate")
+
+    def test_ivf(self):
+        cpu, _xb, xq = make_ivf(faiss.METRIC_L2, d=16, nb=3000, nlist=4)
+        xq = xq[:40]
+        res = faiss.StandardNeuronResources("simulate")
+        index = faiss.NeuronIndexIVFFlat(res, cpu, config=ivf_config())
+        index.nprobe = cpu.nprobe = 2
+        np.testing.assert_array_equal(index.search(xq, 10)[1], cpu.search(xq, 10)[1])
 
 
 if __name__ == "__main__":

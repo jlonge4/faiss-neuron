@@ -1,6 +1,6 @@
 # faiss-neuron
 
-Faiss with exact nearest-neighbor search on AWS Trainium and Inferentia.
+Faiss with flat and IVF-Flat nearest-neighbor search on AWS Trainium and Inferentia.
 
 ```python
 import faiss
@@ -10,7 +10,12 @@ index = faiss.NeuronIndexFlatIP(res, d)        # or NeuronIndexFlatL2
 index.add(xb)                                  # float32 [n, d]
 D, I = index.search(xq, k)                     # float32 [nq, k], int64 [nq, k]
 
-index = faiss.index_cpu_to_neuron(res, 0, cpu_index)   # from IndexFlat / IndexFlatL2 / IndexFlatIP
+index = faiss.NeuronIndexIVFFlat(res, d, nlist)      # k-means on the NeuronCore
+index.train(xt)
+index.add(xb)
+index.nprobe = 16
+
+index = faiss.index_cpu_to_neuron(res, 0, cpu_index)   # from IndexFlat* or IndexIVFFlat
 cpu_index = faiss.index_neuron_to_cpu(index)
 D, I = faiss.knn_neuron(res, xq, xb, k)
 ```
@@ -66,6 +71,22 @@ Four host threads drive the cores (`FAISS_NEURON_SEARCH_WORKERS`); each queues i
 launches, then collects the results. With 64 cores at 16M vectors each core holds one
 segment, so per-core host work (query upload, launch, readback) limits throughput.
 
+### IVF-Flat
+
+trn2.3xlarge, one logical NeuronCore, 1M vectors, d=768, nlist=1024, k=10, bf16 storage,
+time per batch. CPU is `IndexIVFFlat` on the same host's 12 vCPUs.
+
+| queries | Neuron flat | Neuron IVF nprobe=16 | CPU IVF nprobe=16 | Neuron IVF nprobe=64 | CPU IVF nprobe=64 |
+|---|---|---|---|---|---|
+| 1 | 3.5 ms | 3.7 ms | 8.4 ms | 4.7 ms | 36 ms |
+| 128 | 3.9 ms | 34 ms | 177 ms | 44 ms | 691 ms |
+| 1000 | 17 ms | 63 ms | 1,357 ms | 169 ms | 5,317 ms |
+
+At 1M vectors the flat index is faster than IVF-Flat on Neuron; IVF-Flat is for indexes too
+large to scan per query. With float32 storage, results equal `IndexIVFFlat.search_preassigned`
+with the same probes (max relative distance error 5e-7). `train()` runs k-means with
+`faiss.Clustering` defaults; on this data it took 125 s (CPU: 20 s).
+
 ## How it works
 
 - `add()` stores the vectors in segments of 262,144 and copies each segment to device memory
@@ -84,6 +105,10 @@ segment, so per-core host work (query upload, launch, readback) limits throughpu
   batches keep k per chunk directly.
 - L2 and inner product use the same kernel: each stored vector has two extra rows holding
   `-‖x‖²` (L2) or 0 (IP), and each query has two matching ones.
+- IVF-Flat stores each inverted list in blocks of 512 vectors. A search finds each query's
+  nprobe nearest centroids with the flat kernel, then `ivf_scan_kernel` runs slots that each
+  pair one block with up to 128 of the queries probing it; the block start and query rows are
+  read on the device, so one compiled kernel serves every batch. The host merges the top k.
 - The kernel is compiled on the first search of each shape (10 to 30 s) and cached by
   torch-neuronx. Query batches are padded to 16, 128, 256, 512 or 1024 rows.
 
@@ -101,6 +126,13 @@ segment, so per-core host work (query upload, launch, readback) limits throughpu
 | `devices` | None | logical NeuronCores to spread segments over; overrides `device` |
 | `segments_per_call` | None | segments of one core per kernel launch; None means 4 when `devices` has several cores, else 1 |
 
+`NeuronIndexIVFFlatConfig` adds:
+
+| field | default | meaning |
+|---|---|---|
+| `quantizer_storage_dtype` | `"float32"` | storage of the coarse centroids |
+| `slots_per_call` | 256 | list blocks scanned per kernel launch (even); small searches use 32 |
+
 `StandardNeuronResources(backend)` picks where the kernel runs:
 
 | backend | runs on | needs |
@@ -113,7 +145,8 @@ The default, `auto`, picks the first one available.
 
 ## Limitations
 
-- Exact search only (`IndexFlatL2`, `IndexFlatIP`).
+- Supported indexes: `IndexFlatL2`, `IndexFlatIP` and `IndexIVFFlat` (one NeuronCore).
+- IVF-Flat copies all lists to the device again after each `add()` that precedes a search.
 - Neuron indexes are Python objects. To nest one in `IndexIDMap` or `IndexShards`, or to save
   it, convert it with `index_neuron_to_cpu` first.
 - fp32 storage at d=768 with the default segment supports k=32 but not k=100; larger k needs a

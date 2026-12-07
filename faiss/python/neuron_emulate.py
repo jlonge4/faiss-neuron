@@ -61,3 +61,20 @@ def flash_topk_emulated(q_t, db_t, k8=16, chunk_w=4096, kc=0):
     vals, col = _select(cand_v, k8)
     ids = np.take_along_axis(cand_i, col, axis=1)
     return np.hstack([vals, m[:, None]]), ids.astype(np.uint32)
+
+
+def ivf_scan_emulated(q, db_t, slot_col, slot_q, k8=16, block=512):
+    """Same results as neuron_kernels.ivf_scan_kernel:
+    (vals [n_slots * 128, k8] float32, ids [n_slots * 128, k8] uint32)."""
+    qf = np.asarray(q, dtype=np.float32)
+    dbf = np.asarray(db_t, dtype=np.float32)
+    n_slots = slot_col.shape[0]
+    vals = np.empty((n_slots * 128, k8), np.float32)
+    ids = np.empty((n_slots * 128, k8), np.uint32)
+    for s in range(n_slots):
+        c0 = int(slot_col[s, 0])
+        rows = slice(s * 128, (s + 1) * 128)
+        scores = qf[slot_q[rows, 0]] @ dbf[:, c0:c0 + block]
+        v, p = _select(scores.astype(np.float32), k8)
+        vals[rows], ids[rows] = v, p
+    return vals, ids

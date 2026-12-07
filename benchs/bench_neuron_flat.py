@@ -57,7 +57,7 @@ def main():
         index.search(xq, args.k)  # warm up (and compile, on first use)
         t0 = time.perf_counter()
         for _ in range(args.iters):
-            D, I = index.search(xq, args.k)
+            _D, I = index.search(xq, args.k)
         return (time.perf_counter() - t0) / args.iters, I
 
     t0 = time.perf_counter()
