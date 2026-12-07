@@ -63,18 +63,28 @@ def flash_topk_emulated(q_t, db_t, k8=16, chunk_w=4096, kc=0):
     return np.hstack([vals, m[:, None]]), ids.astype(np.uint32)
 
 
-def ivf_scan_emulated(q, db_t, slot_col, slot_q, k8=16, block=512):
-    """Same results as neuron_kernels.ivf_scan_kernel:
+def ivf_scan_emulated(q, db_main, db_tail, slot_blk, slot_q, k8=16, block=512):
+    """Same results as neuron_kernels.ivf_scan_kernel (partition-major blocks):
     (vals [n_slots * 128, k8] float32, ids [n_slots * 128, k8] uint32)."""
     qf = np.asarray(q, dtype=np.float32)
-    dbf = np.asarray(db_t, dtype=np.float32)
-    n_slots = slot_col.shape[0]
+    d = qf.shape[1]
+    n_full, tail = d // 128, d % 128
+    mf = np.asarray(db_main, dtype=np.float32)
+    tf = np.asarray(db_tail, dtype=np.float32)
+    n_slots = slot_blk.shape[0]
     vals = np.empty((n_slots * 128, k8), np.float32)
     ids = np.empty((n_slots * 128, k8), np.uint32)
     for s in range(n_slots):
-        c0 = int(slot_col[s, 0])
+        m0, t0 = int(slot_blk[s, 0]), int(slot_blk[s, 1])
+        parts = []
+        if n_full:
+            main = mf[m0:m0 + 128].reshape(128, n_full, block)
+            parts.append(main.transpose(1, 0, 2).reshape(n_full * 128, block))
+        if tail:
+            parts.append(tf[t0:t0 + tail])
+        blk = np.concatenate(parts)
         rows = slice(s * 128, (s + 1) * 128)
-        scores = qf[slot_q[rows, 0]] @ dbf[:, c0:c0 + block]
+        scores = qf[slot_q[rows, 0]] @ blk
         v, p = _select(scores.astype(np.float32), k8)
         vals[rows], ids[rows] = v, p
     return vals, ids

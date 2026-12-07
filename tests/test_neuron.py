@@ -255,8 +255,8 @@ def ivf_config(storage_dtype="float32"):
 
 class TestNeuronIVFFlat(unittest.TestCase):
 
-    def do_exact(self, metric, nprobe=4, k=10, nq=300):
-        cpu, _xb, xq = make_ivf(metric)
+    def do_exact(self, metric, nprobe=4, k=10, nq=300, d=32):
+        cpu, _xb, xq = make_ivf(metric, d=d)
         xq = xq[:nq]
         res = faiss.StandardNeuronResources(BACKEND)
         index = faiss.NeuronIndexIVFFlat(res, cpu, config=ivf_config())
@@ -281,6 +281,14 @@ class TestNeuronIVFFlat(unittest.TestCase):
 
     def test_few_queries(self):
         self.do_exact(faiss.METRIC_L2, nq=3)
+
+    # Block storage: d + 2 = 128 is one full tile and no tail rows; d = 130
+    # is a full tile plus 4 tail rows; d = 32 (above) is tail rows only.
+    def test_d_one_full_tile(self):
+        self.do_exact(faiss.METRIC_L2, d=126, nq=150)
+
+    def test_d_full_tile_and_tail(self):
+        self.do_exact(faiss.METRIC_INNER_PRODUCT, d=130, nq=150)
 
     def test_bf16(self):
         cpu, _xb, xq = make_ivf(faiss.METRIC_L2)
@@ -394,6 +402,14 @@ class TestNeuronSimulator(unittest.TestCase):
 
     def test_recheck(self):
         run_recheck(self, "simulate")
+
+    def test_ivf_full_tile_and_tail(self):
+        cpu, _xb, xq = make_ivf(faiss.METRIC_INNER_PRODUCT, d=130, nb=1200, nlist=2)
+        xq = xq[:20]
+        res = faiss.StandardNeuronResources("simulate")
+        index = faiss.NeuronIndexIVFFlat(res, cpu, config=ivf_config())
+        index.nprobe = cpu.nprobe = 1
+        np.testing.assert_array_equal(index.search(xq, 10)[1], cpu.search(xq, 10)[1])
 
     def test_ivf(self):
         cpu, _xb, xq = make_ivf(faiss.METRIC_L2, d=16, nb=3000, nlist=4)

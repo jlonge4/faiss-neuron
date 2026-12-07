@@ -78,14 +78,17 @@ time per batch. CPU is `IndexIVFFlat` on the same host's 12 vCPUs.
 
 | queries | Neuron flat | Neuron IVF nprobe=16 | CPU IVF nprobe=16 | Neuron IVF nprobe=64 | CPU IVF nprobe=64 |
 |---|---|---|---|---|---|
-| 1 | 3.5 ms | 3.7 ms | 8.4 ms | 4.7 ms | 36 ms |
-| 128 | 3.9 ms | 34 ms | 177 ms | 44 ms | 691 ms |
-| 1000 | 17 ms | 63 ms | 1,357 ms | 169 ms | 5,317 ms |
+| 1 | 3.5 ms | 2.6 ms | 7.9 ms | 3.5 ms | 32 ms |
+| 128 | 3.9 ms | 19 ms | 174 ms | 24 ms | 709 ms |
+| 1000 | 17 ms | 36 ms | 1,350 ms | 106 ms | 5,269 ms |
 
 At 1M vectors the flat index is faster than IVF-Flat on Neuron; IVF-Flat is for indexes too
 large to scan per query. With float32 storage, results equal `IndexIVFFlat.search_preassigned`
 with the same probes (max relative distance error 5e-7). `train()` runs k-means with
 `faiss.Clustering` defaults; on this data it took 125 s (CPU: 20 s).
+
+With batches, most probed blocks are probed by only a few queries, so most of the
+database is read for few queries; the slots then cost more than the flat scan.
 
 ## How it works
 
@@ -105,10 +108,12 @@ with the same probes (max relative distance error 5e-7). `train()` runs k-means 
   batches keep k per chunk directly.
 - L2 and inner product use the same kernel: each stored vector has two extra rows holding
   `-‖x‖²` (L2) or 0 (IP), and each query has two matching ones.
-- IVF-Flat stores each inverted list in blocks of 512 vectors. A search finds each query's
-  nprobe nearest centroids with the flat kernel, then `ivf_scan_kernel` runs slots that each
-  pair one block with up to 128 of the queries probing it; the block start and query rows are
-  read on the device, so one compiled kernel serves every batch. The host merges the top k.
+- IVF-Flat stores each inverted list in blocks of 512 vectors, partition-major, so a block
+  loads with two contiguous DMAs. A search finds each query's nprobe nearest centroids with
+  the flat kernel, then `ivf_scan_kernel` runs slots that each pair one block with up to 128
+  of the queries probing it. The block and query rows are read on the device (slot tables
+  loaded once per launch), so one compiled kernel serves every batch. The host merges the
+  top k.
 - The kernel is compiled on the first search of each shape (10 to 30 s) and cached by
   torch-neuronx. Query batches are padded to 16, 128, 256, 512 or 1024 rows.
 
