@@ -41,6 +41,24 @@ Accuracy against `IndexFlat`, same data, 1024 queries:
 
 With bf16, results differ only where neighbors are within bf16 precision of each other.
 
+### Multiple NeuronCores
+
+`faiss.index_cpu_to_all_neurons(index)` spreads the database segments over all logical
+NeuronCores (or `ncores=N` of them). Each core searches its own segments and the host merges
+the results; ids match the single-core run exactly. trn2.48xlarge, d=768, k=10, bf16, IP:
+
+| vectors | cores | 128 queries | 1024 queries |
+|---|---|---|---|
+| 1M | 1 | 27,345 QPS | 43,358 QPS |
+| 1M | 4 | 33,292 QPS | 100,715 QPS |
+| 16M | 1 | 1,951 QPS | 3,074 QPS |
+| 16M | 4 | 5,123 QPS | 10,285 QPS |
+| 16M | 16 | 4,214 QPS | 21,370 QPS |
+| 16M | 64 | 3,869 QPS | 18,249 QPS |
+
+Past 4 to 16 cores the per-search host work (one query upload and one thread per core, then
+the merge) dominates, so more cores stop helping.
+
 ## How it works
 
 - `add()` stores the vectors in segments of 262,144 and copies each segment to device memory

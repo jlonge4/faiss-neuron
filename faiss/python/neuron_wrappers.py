@@ -78,6 +78,16 @@ def get_num_neurons():
         return 0
 
 
+def get_num_neuron_cores():
+    """Number of logical NeuronCores torch-neuronx can use (0 if none)."""
+    try:
+        import torch
+        import torch_neuronx  # noqa: F401
+        return int(torch.neuron.device_count())
+    except Exception:
+        return 0
+
+
 def _to_torch(a):
     """numpy (float32 or ml_dtypes.bfloat16) -> torch tensor with the same bytes."""
     import torch
@@ -126,13 +136,13 @@ class StandardNeuronResources:
     def getBackend(self):
         return self.backend
 
-    def _to_device(self, segment, device):
-        """Copy a host segment to Neuron device memory (torch-neuronx)."""
+    def _to_device(self, segment):
+        """Copy a host segment to its NeuronCore's memory (torch-neuronx)."""
         import torch_neuronx  # noqa: F401  (registers the "neuron" device)
-        segment.dev = _to_torch(segment.host).to(f"neuron:{device}")
+        segment.dev = _to_torch(segment.host).to(f"neuron:{segment.device}")
         segment.dirty = False
 
-    def _flash_topk(self, q_t, segment, k8, chunk_w, device):
+    def _flash_topk(self, q_t, segment, k8, chunk_w, q_dev=None):
         """Top candidates of one segment: (scores [Q, P*k8] float32, ids [Q, P*k8])."""
         if self.backend == "emulate":
             from faiss.neuron_emulate import flash_topk_emulated
@@ -145,10 +155,11 @@ class StandardNeuronResources:
             vals, ids = self._simulated(q_t, segment.host, k8=k8, chunk_w=chunk_w)
             return _join_programs(np.asarray(vals), np.asarray(ids), q_t, segment, k8)
         if segment.dirty:
-            self._to_device(segment, device)
+            self._to_device(segment)
+        if q_dev is None:
+            q_dev = _to_torch(q_t).to(segment.dev.device)
         from faiss.neuron_kernels import flash_topk_kernel
-        vals, ids = flash_topk_kernel(
-            _to_torch(q_t).to(segment.dev.device), segment.dev, k8=k8, chunk_w=chunk_w)
+        vals, ids = flash_topk_kernel(q_dev, segment.dev, k8=k8, chunk_w=chunk_w)
         return _join_programs(vals.cpu().numpy(), ids.cpu().numpy(), q_t, segment, k8)
 
 
@@ -156,7 +167,8 @@ class NeuronIndexConfig:
     """Configuration for Neuron indexes (analog of GpuIndexConfig)."""
 
     def __init__(self):
-        self.device = 0
+        self.device = 0                   # logical NeuronCore
+        self.devices = None               # list of NeuronCores to shard over; overrides device
         self.storage_dtype = "bfloat16"   # or "float32"
         self.chunk_w = 4096               # vectors per selection chunk, multiple of 512
         self.segment = 262144             # vectors per kernel call, multiple of chunk_w
@@ -182,9 +194,10 @@ class NeuronClonerOptions:
 class _Segment:
     """One fixed-size slice of the database: host copy plus optional device copy."""
 
-    def __init__(self, d, size, dtype):
+    def __init__(self, d, size, dtype, device):
         self.host = np.zeros((d + 2, size), dtype=dtype)
         self.host[d, :] = _PAD_BIAS
+        self.device = device
         self.dev = None
         self.dirty = True
 
@@ -251,7 +264,14 @@ class NeuronIndexFlat:
     # -- Index API --------------------------------------------------------
 
     def getDevice(self):
-        return self._config.device
+        return self._devices()[0]
+
+    def getDevices(self):
+        return self._devices()
+
+    def _devices(self):
+        devices = self._config.devices
+        return list(devices) if devices else [self._config.device]
 
     def getResources(self):
         return self._res
@@ -281,7 +301,10 @@ class NeuronIndexFlat:
         while i < n:
             pos = self.ntotal % seg_size
             if pos == 0:
-                self._segments.append(_Segment(d, seg_size, self._dtype))
+                # Segments go round-robin over the NeuronCores.
+                devices = self._devices()
+                device = devices[len(self._segments) % len(devices)]
+                self._segments.append(_Segment(d, seg_size, self._dtype, device))
             seg = self._segments[-1]
             m = min(n - i, seg_size - pos)
             seg.host[:d, pos:pos + m] = stored[i:i + m].T
@@ -337,12 +360,36 @@ class NeuronIndexFlat:
         q[:n, :d] = alpha * x
         q[:, d:] = 1.0
         q_t = np.ascontiguousarray(q.T.astype(self._dtype))
-        vals, ids = [], []
+
+        def run(seg_ids):
+            """Search the given segments (all on one NeuronCore)."""
+            q_dev = None
+            if self._res.backend == "neuron":
+                seg0 = self._segments[seg_ids[0]]
+                if seg0.dirty:
+                    self._res._to_device(seg0)
+                q_dev = _to_torch(q_t).to(seg0.dev.device)
+            out = []
+            for s in seg_ids:
+                v, i = self._res._flash_topk(q_t, self._segments[s], k8, chunk_w, q_dev)
+                out.append((np.asarray(v, dtype="float32")[:n],
+                            np.asarray(i).astype("int64")[:n] + s * seg_size))
+            return out
+
+        by_device = {}
         for s, seg in enumerate(self._segments):
-            v, i = self._res._flash_topk(q_t, seg, k8, chunk_w, self._config.device)
-            vals.append(np.asarray(v, dtype="float32")[:n])
-            ids.append(np.asarray(i).astype("int64")[:n] + s * seg_size)
-        return _merge_candidates(np.hstack(vals), np.hstack(ids), k)
+            by_device.setdefault(seg.device, []).append(s)
+        groups = list(by_device.values())
+        if len(groups) > 1 and self._res.backend == "neuron":
+            # One thread per NeuronCore, so the cores search their segments in parallel.
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(len(groups)) as pool:
+                results = [r for rs in pool.map(run, groups) for r in rs]
+        else:
+            results = [r for g in groups for r in run(g)]
+        vals = np.hstack([v for v, _ in results])
+        ids = np.hstack([i for _, i in results])
+        return _merge_candidates(vals, ids, k)
 
     def search(self, x, k, *, params=None, D=None, I=None):
         if params is not None:
@@ -467,6 +514,27 @@ def index_cpu_to_neuron(provider, device, index, options=None):
     if options is not None:
         config.storage_dtype = options.storage_dtype
     return NeuronIndexFlat(provider, index, None, config)
+
+
+def index_cpu_to_all_neurons(index, co=None, ncores=-1, provider=None):
+    """Copy a CPU index to all NeuronCores, sharding the vectors over them
+    (analog of index_cpu_to_all_gpus with sharding).
+
+    ncores=-1 uses every logical NeuronCore torch-neuronx reports.
+    """
+    if ncores == -1:
+        ncores = max(1, get_num_neuron_cores())
+    index = downcast_index(index)
+    if not isinstance(index, IndexFlat):
+        raise RuntimeError(
+            f"{type(index).__name__} is not implemented on Neuron "
+            "(supported: IndexFlat, IndexFlatL2, IndexFlatIP)")
+    config = NeuronIndexFlatConfig()
+    config.devices = list(range(ncores))
+    if co is not None:
+        config.storage_dtype = co.storage_dtype
+    res = provider if provider is not None else StandardNeuronResources()
+    return NeuronIndexFlat(res, index, None, config)
 
 
 def index_neuron_to_cpu(neuron_index):

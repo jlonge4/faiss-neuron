@@ -160,6 +160,20 @@ class TestNeuronCloner(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             faiss.index_cpu_to_neuron(res, 0, faiss.IndexHNSWFlat(8, 16))
 
+    def test_sharded(self):
+        # Segments spread over several NeuronCores give the same results as one.
+        _, xb, xq = get_dataset_2(32, 0, 3000, 20)
+        res = faiss.StandardNeuronResources(BACKEND)
+        ncores = max(2, faiss.get_num_neuron_cores()) if BACKEND == "neuron" else 3
+        config = small_config()
+        config.devices = list(range(ncores))
+        index = faiss.NeuronIndexFlatL2(res, 32, config)
+        index.add(xb)
+        self.assertEqual(len({s.device for s in index._segments}), min(ncores, 3))
+        ref = faiss.IndexFlatL2(32)
+        ref.add(xb)
+        np.testing.assert_array_equal(index.search(xq, 10)[1], ref.search(xq, 10)[1])
+
     def test_knn_neuron(self):
         _, xb, xq = get_dataset_2(32, 0, 1000, 10)
         res = faiss.StandardNeuronResources(BACKEND)

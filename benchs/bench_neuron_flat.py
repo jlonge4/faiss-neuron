@@ -29,6 +29,7 @@ def main():
     p.add_argument("--iters", type=int, default=5)
     p.add_argument("--segment", type=int, default=None, help="vectors per kernel call")
     p.add_argument("--no-cpu", action="store_true", help="skip the CPU baseline")
+    p.add_argument("--ncores", type=int, default=1, help="NeuronCores to shard over (-1: all)")
     args = p.parse_args()
 
     rs = np.random.RandomState(0)
@@ -44,10 +45,13 @@ def main():
     config.storage_dtype = args.storage
     if args.segment:
         config.segment = args.segment
+    if args.ncores != 1:
+        n = faiss.get_num_neuron_cores() if args.ncores == -1 else args.ncores
+        config.devices = list(range(n))
     index = faiss.NeuronIndexFlat(res, args.d, metric, config)
     index.add(xb)
     print(f"backend={res.getBackend()} nb={args.nb} nq={args.nq} d={args.d} "
-          f"k={args.k} storage={args.storage}")
+          f"k={args.k} storage={args.storage} cores={len(index.getDevices())}")
 
     def timed(index):
         index.search(xq, args.k)  # warm up (and compile, on first use)
