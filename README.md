@@ -78,9 +78,9 @@ time per batch. CPU is `IndexIVFFlat` on the same host's 12 vCPUs.
 
 | queries | Neuron flat | Neuron IVF nprobe=16 | CPU IVF nprobe=16 | Neuron IVF nprobe=64 | CPU IVF nprobe=64 |
 |---|---|---|---|---|---|
-| 1 | 3.5 ms | 2.6 ms | 7.9 ms | 3.5 ms | 32 ms |
-| 128 | 3.9 ms | 19 ms | 174 ms | 24 ms | 709 ms |
-| 1000 | 17 ms | 36 ms | 1,350 ms | 106 ms | 5,269 ms |
+| 1 | 3.6 ms | 2.5 ms | 7.7 ms | 3.5 ms | 32 ms |
+| 128 | 3.9 ms | 13 ms | 176 ms | 15 ms | 720 ms |
+| 1000 | 17 ms | 22 ms | 1,344 ms | 49 ms | 5,365 ms |
 
 At 1M vectors the flat index is faster than IVF-Flat on Neuron; IVF-Flat is for indexes too
 large to scan per query. With float32 storage, results equal `IndexIVFFlat.search_preassigned`
@@ -110,10 +110,11 @@ database is read for few queries; the slots then cost more than the flat scan.
   `-‖x‖²` (L2) or 0 (IP), and each query has two matching ones.
 - IVF-Flat stores each inverted list in blocks of 512 vectors, partition-major, so a block
   loads with two contiguous DMAs. A search finds each query's nprobe nearest centroids with
-  the flat kernel, then `ivf_scan_kernel` runs slots that each pair one block with up to 128
-  of the queries probing it. The block and query rows are read on the device (slot tables
-  loaded once per launch), so one compiled kernel serves every batch. The host merges the
-  top k.
+  the flat kernel, then `ivf_scan_kernel` runs slots that each pair a segment of a list (up
+  to 4 blocks, chosen per index from the list sizes) with up to 128 of the queries probing
+  it, and select the top k over the whole segment. The blocks and query rows are read on the
+  device (slot tables loaded once per launch), so one compiled kernel serves every batch.
+  The host merges the top k.
 - The kernel is compiled on the first search of each shape (10 to 30 s) and cached by
   torch-neuronx. Query batches are padded to 16, 128, 256, 512 or 1024 rows.
 
@@ -136,7 +137,7 @@ database is read for few queries; the slots then cost more than the flat scan.
 | field | default | meaning |
 |---|---|---|
 | `quantizer_storage_dtype` | `"float32"` | storage of the coarse centroids |
-| `slots_per_call` | 256 | list blocks scanned per kernel launch (even); small searches use 32 |
+| `slots_per_call` | 512 | list segments scanned per kernel launch (even); launches of 8 to 256 slots pack the rest |
 
 `StandardNeuronResources(backend)` picks where the kernel runs:
 
