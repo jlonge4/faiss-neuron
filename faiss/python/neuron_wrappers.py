@@ -125,7 +125,7 @@ class StandardNeuronResources:
     backend: "auto" | "neuron" | "simulate" | "emulate"
     """
 
-    def __init__(self, backend="auto"):
+    def __init__(self, backend="auto", lnc=None):
         if backend == "auto":
             if not _nki_available():
                 backend = "emulate"
@@ -139,7 +139,12 @@ class StandardNeuronResources:
                 "(use auto, neuron, simulate or emulate)")
         self.backend = backend
         # Kernel programs per launch: one per physical core of the logical core.
-        self.lnc = 1 if backend == "emulate" else int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "1"))
+        if backend == "emulate":
+            self.lnc = 1
+        elif lnc is not None:
+            self.lnc = int(lnc)
+        else:
+            self.lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "1"))
         self._simulated = None
 
     def getBackend(self):
@@ -165,7 +170,8 @@ class StandardNeuronResources:
             if self._simulated is None:
                 import nki
                 from faiss.neuron_kernels import flash_topk_kernel
-                self._simulated = nki.simulate(flash_topk_kernel)
+                kern = flash_topk_kernel[self.lnc] if self.lnc > 1 else flash_topk_kernel
+                self._simulated = nki.simulate(kern)
             vals, ids = self._simulated(q_t, db, k8=k8, chunk_w=chunk_w, seg=seg, kc=kc)
             return _join_programs(np.asarray(vals), np.asarray(ids), q_t.shape[1], seg,
                                   db.shape[1] // seg, k8)
@@ -181,26 +187,27 @@ class StandardNeuronResources:
         vals, ids = launched
         return _join_programs(vals.cpu().numpy(), ids.cpu().numpy(), Q, seg, G, k8)
 
-    def _ivf_launch(self, q, db, slot_blk, slot_q, k8):
-        """Start ivf_scan_kernel. db is the (main, tail) block storage. On the
+    def _ivf_launch(self, q, db, slot_seg, slot_q, k8, d):
+        """Start ivf_scan_kernel. db is the (main, tail) segment storage. On the
         neuron backend q and db are device tensors and the result stays on the
         device until _ivf_finish."""
         main, tail = db
         if self.backend == "emulate":
             from faiss.neuron_emulate import ivf_scan_emulated
-            return ivf_scan_emulated(q, main, tail, slot_blk, slot_q, k8=k8)
+            return ivf_scan_emulated(q, main, tail, slot_seg, slot_q, k8=k8, d=d)
         if self.backend == "simulate":
             import nki
             from faiss.neuron_kernels import ivf_scan_kernel
             if getattr(self, "_ivf_simulated", None) is None:
-                self._ivf_simulated = nki.simulate(ivf_scan_kernel)
-            v, i = self._ivf_simulated(q, main, tail, slot_blk, slot_q, k8=k8)
+                kern = ivf_scan_kernel[self.lnc] if self.lnc > 1 else ivf_scan_kernel
+                self._ivf_simulated = nki.simulate(kern)
+            v, i = self._ivf_simulated(q, main, tail, slot_seg, slot_q, k8=k8, d=d)
             return np.asarray(v), np.asarray(i)
         import torch
         from faiss.neuron_kernels import ivf_scan_kernel
         dev = main.device
-        return ivf_scan_kernel(q, main, tail, torch.from_numpy(slot_blk).to(dev),
-                               torch.from_numpy(slot_q).to(dev), k8=k8)
+        return ivf_scan_kernel(q, main, tail, torch.from_numpy(slot_seg).to(dev),
+                               torch.from_numpy(slot_q).to(dev), k8=k8, d=d)
 
     def _ivf_finish(self, launched):
         vals, ids = launched
@@ -257,6 +264,7 @@ class _Segment:
         self.host = np.zeros((d + 2, size), dtype=dtype)
         self.host[d, :] = _PAD_BIAS
         self.device = device
+        self.nvalid = 0
         self.dirty = True
 
 
@@ -371,6 +379,7 @@ class NeuronIndexFlat:
             seg.host[:d, pos:pos + m] = stored[i:i + m].T
             seg.host[d, pos:pos + m] = hi[i:i + m]
             seg.host[d + 1, pos:pos + m] = lo[i:i + m]
+            seg.nvalid += m
             seg.dirty = True
             self.ntotal += m
             i += m
@@ -422,6 +431,14 @@ class NeuronIndexFlat:
         q[:n, :d] = alpha * x
         q[:, d:] = 1.0
         q_t = np.ascontiguousarray(q.T.astype(self._dtype))
+        # On full IP segments, metric rows are all zeros. When dropping them
+        # removes a full K-tile (e.g. d=768 -> 6 tiles instead of 7), slice the
+        # contiguous prefix [:d, :] to save a tail DMA and a matmul per block.
+        can_drop_metric = (
+            self.metric_type == METRIC_INNER_PRODUCT
+            and _div_ceil(d, 128) < _div_ceil(d + 2, 128)
+        )
+        q_t_nom = np.ascontiguousarray(q_t[:d, :]) if can_drop_metric else None
 
         res = self._res
         groups = self._launch_groups()
@@ -432,15 +449,25 @@ class NeuronIndexFlat:
             launched = []
             for g in work:
                 device = self._segments[g[0]].device
+                drop_m = can_drop_metric and all(self._segments[s].nvalid == seg_size for s in g)
+                q_host = q_t_nom if drop_m else q_t
                 if res.backend == "neuron":
                     db = self._dev_groups[g]
-                    if device not in q_dev:
-                        q_dev[device] = _to_torch(q_t).to(db.device)
+                    if drop_m:
+                        db = db[:d, :]
+                    q_key = (device, drop_m)
+                    if q_key not in q_dev:
+                        q_dev[q_key] = _to_torch(q_host).to(db.device)
                 elif len(g) == 1:
-                    db = self._segments[g[0]].host
+                    db = self._segments[g[0]].host[:d, :] if drop_m else self._segments[g[0]].host
                 else:
-                    db = np.hstack([self._segments[s].host for s in g])
-                launched.append(res._launch(q_t, db, k8, chunk_w, seg_size, kc, q_dev.get(device)))
+                    db = np.hstack([
+                        self._segments[s].host[:d, :] if drop_m else self._segments[s].host
+                        for s in g
+                    ])
+                launched.append(
+                    res._launch(q_host, db, k8, chunk_w, seg_size, kc, q_dev.get((device, drop_m)))
+                )
             out = []
             for g, l in zip(work, launched):
                 for s, (v, i, m) in zip(g, res._finish(l, bucket, seg_size, len(g), k8)):
@@ -858,21 +885,32 @@ class NeuronIndexIVFFlat:
         self.add_with_ids(x, np.arange(self.ntotal, self.ntotal + len(x)))
 
     def _build(self):
-        """Lay the lists out in blocks of IVF_BLOCK vectors (plus one
-        all-padding block), in the partition-major storage of ivf_scan_kernel,
-        and copy them to the device."""
+        """Lay the lists out in contiguous multi-block segments of WB = n_b * IVF_BLOCK
+        vectors (plus one all-padding segment), in the partition-major storage of
+        ivf_scan_kernel, and copy them to the device."""
         if self._layout is not None:
             return self._layout
+        from faiss.neuron_kernels import ivf_sbuf_bytes_per_partition
         W, d = self._block, self.d
         sizes = np.bincount(self._list_of, minlength=self.nlist)
         nblk = (sizes + W - 1) // W
-        blk_start = np.concatenate([[0], np.cumsum(nblk)[:-1]]).astype("int64")
-        pad_block = int(nblk.sum())
-        n_cols = (pad_block + 1) * W
+        itemsize = self._dtype.itemsize
+        use_dma_tr = (itemsize == 2)
+        max_b = 1
+        for b in range(2, 5):
+            if ivf_sbuf_bytes_per_partition(
+                    d + 2, 2, 64, itemsize, b, use_dma_transpose=use_dma_tr) <= _SBUF_FMAX_BYTES:
+                max_b = b
+        n_b = _ivf_blocks_per_slot(nblk, max_b=max_b)
+        WB = n_b * W
+        nseg = (sizes + WB - 1) // WB
+        seg_start = np.concatenate([[0], np.cumsum(nseg)[:-1]]).astype("int64")
+        n_segs = int(nseg.sum())
+        n_cols = (n_segs + 1) * WB
         order = np.argsort(self._list_of, kind="stable")
         lists = self._list_of[order]
         list_first = np.concatenate([[0], np.cumsum(sizes)[:-1]])
-        col = blk_start[lists] * W + (np.arange(len(order)) - list_first[lists])
+        col = seg_start[lists] * WB + (np.arange(len(order)) - list_first[lists])
         xs = self._x[order]
         if self.metric_type == METRIC_L2:
             xf = xs.astype("float32")
@@ -888,7 +926,7 @@ class NeuronIndexIVFFlat:
         db_t[d + 1, col] = lo
         col_ids = np.full(n_cols, -1, dtype="int64")
         col_ids[col] = self._ids[order]
-        main, tail = _ivf_partition_major(db_t, W)
+        main, tail = _ivf_partition_major(db_t, WB)
         del db_t
         if self._res.backend == "neuron":
             self._dev = None
@@ -896,20 +934,7 @@ class NeuronIndexIVFFlat:
                          self._res._upload(tail, self._config.device))
         else:
             self._dev = (main, tail)
-        # Segments: up to n_b consecutive blocks of one list, scanned by one slot.
-        n_b = _ivf_blocks_per_slot(nblk)
-        nseg = (nblk + n_b - 1) // n_b
-        seg_start = np.concatenate([[0], np.cumsum(nseg)[:-1]]).astype("int64")
-        n_segs = int(nseg.sum())
-        seg_list = np.repeat(np.arange(self.nlist), nseg)
-        seg_rank = np.arange(n_segs) - np.repeat(seg_start, nseg)
-        first_blk = blk_start[seg_list] + seg_rank * n_b
-        last_blk = blk_start[seg_list] + nblk[seg_list]
-        seg_blocks = first_blk[:, None] + np.arange(n_b)[None, :]
-        seg_blocks = np.where(seg_blocks < last_blk[:, None], seg_blocks, pad_block)
-        # The extra row is the all-padding segment, for unused slots.
-        seg_blocks = np.vstack([seg_blocks, np.full((1, n_b), pad_block)])
-        self._layout = (nseg, seg_start, n_segs, seg_blocks, col_ids)
+        self._layout = (nseg, seg_start, n_segs, n_b, col_ids)
         return self._layout
 
     # -- search ---------------------------------------------------------------
@@ -958,10 +983,12 @@ class NeuronIndexIVFFlat:
         """(small sizes, large size): slots per launch that fit in SBUF."""
         from faiss.neuron_kernels import ivf_sbuf_bytes_per_partition
         lnc = max(1, self._res.lnc)
+        use_dma_tr = (self._dtype.itemsize == 2)
 
         def fits(n):
             return ivf_sbuf_bytes_per_partition(
-                self.d + 2, n // lnc, k8, self._dtype.itemsize, n_b) <= _SBUF_FMAX_BYTES
+                self.d + 2, n // lnc, k8, self._dtype.itemsize, n_b,
+                use_dma_transpose=use_dma_tr) <= _SBUF_FMAX_BYTES
         large = self._config.slots_per_call
         while large > 2 * lnc and not fits(large):
             large //= 2
@@ -972,16 +999,18 @@ class NeuronIndexIVFFlat:
         return small, large
 
     def _search_batch(self, x, k, k8, nprobe, bucket):
-        nseg, seg_start, n_segs, seg_blocks, col_ids = self._build()
+        nseg, seg_start, n_segs, n_b, col_ids = self._build()
         n, d = x.shape
-        W = self._block
-        n_b = seg_blocks.shape[1]
+        WB = n_b * self._block
         assert self._quantizer is not None and self._dev is not None
         probes = self._quantizer.search(x, nprobe)[1]
         alpha = 2.0 if self.metric_type == METRIC_L2 else 1.0
-        q = np.zeros((bucket, d + 2), dtype="float32")
+        # For bfloat16, pad query columns to a multiple of 128 so ivf_scan_kernel
+        # gathers and transposes all K-tiles in one indirect dma_transpose.
+        q_cols = _div_ceil(d + 2, 128) * 128 if self._dtype.itemsize == 2 else d + 2
+        q = np.zeros((bucket, q_cols), dtype="float32")
         q[:n, :d] = alpha * x
-        q[:, d:] = 1.0
+        q[:, d:d + 2] = 1.0
         q = np.ascontiguousarray(q.astype(self._dtype))
         slot_seg, slot_q, p_q, p_seg, p_row, p_rank, width = self._plan(
             probes, nseg, seg_start, n_segs)
@@ -990,7 +1019,6 @@ class NeuronIndexIVFFlat:
             q_in = _to_torch(q).to(self._dev[0].device)
         else:
             q_in = q
-        n_full, tail = (d + 2) // 128, (d + 2) % 128
         # Launch in chunks of the large size (or the small one for small plans),
         # padded with the all-padding segment.
         small, large = self._launch_sizes(k8, n_b)
@@ -1004,15 +1032,11 @@ class NeuronIndexIVFFlat:
             sizes = small + [large]
             size = max((b for b in sizes if b <= left), default=sizes[0])
             m = min(size, left)
-            segs = np.full(size, n_segs, dtype="int64")
-            segs[:m] = slot_seg[s0:s0 + m]
-            blks = seg_blocks[segs]                       # [size, n_b]
-            sb = np.zeros((size, 2 * n_b), dtype="int32")
-            sb[:, 0::2] = blks * 128 if n_full else 0
-            sb[:, 1::2] = blks * tail
+            ss = np.full((size, 1), n_segs, dtype="int32")
+            ss[:m, 0] = slot_seg[s0:s0 + m]
             sq = np.zeros((size * 128, 1), dtype="int32")
             sq[:m * 128, 0] = slot_q[s0 * 128:(s0 + m) * 128]
-            launches.append(res._ivf_launch(q_in, self._dev, sb, sq, k8))
+            launches.append(res._ivf_launch(q_in, self._dev, ss, sq, k8, d + 2))
             s0 += m
         vals = np.empty((n_slots * 128, k8), dtype="float32")
         cols = np.empty((n_slots * 128, k8), dtype="uint32")
@@ -1045,7 +1069,7 @@ class NeuronIndexIVFFlat:
         pair = np.where(valid, pair, 0)
         if len(p_q):
             c = cols[p_row[pair], pos % kk].astype("int64")
-            ids = col_ids[seg_blocks[p_seg[pair], c // W] * W + c % W]
+            ids = col_ids[p_seg[pair] * WB + c]
         else:
             ids = np.full((n, kt), -1, dtype="int64")
         ids = np.where(valid, ids, -1)
@@ -1157,21 +1181,20 @@ def _ivf_blocks_per_slot(nblk, max_b=4):
     return int(np.argmin(cost)) + 1
 
 
-def _ivf_partition_major(db_t, W):
-    """[d, n_blocks * W] -> (main, tail), the block storage of ivf_scan_kernel."""
+def _ivf_partition_major(db_t, WB):
+    """[d, n_segs * WB] -> (main, tail), the contiguous segment storage of ivf_scan_kernel."""
     d, n_cols = db_t.shape
-    n_blk = n_cols // W
+    n_segs = n_cols // WB
     n_full, tail = d // 128, d % 128
     if n_full:
-        main = db_t[:n_full * 128].reshape(n_full, 128, n_blk, W)
-        main = main.transpose(2, 1, 0, 3).reshape(n_blk * 128, n_full * W)
+        main = db_t[:n_full * 128].reshape(n_full, 128, n_segs, WB)
+        main = main.transpose(2, 1, 0, 3).reshape(n_segs, 128, n_full * WB)
     else:
-        main = np.zeros((128, W), dtype=db_t.dtype)
+        main = np.zeros((1, 128, WB), dtype=db_t.dtype)
     if tail:
-        t = db_t[n_full * 128:].reshape(tail, n_blk, W).transpose(1, 0, 2)
-        t = t.reshape(n_blk * tail, W)
+        t = db_t[n_full * 128:].reshape(tail, n_segs, WB).transpose(1, 0, 2)
     else:
-        t = np.zeros((1, W), dtype=db_t.dtype)
+        t = np.zeros((1, 1, WB), dtype=db_t.dtype)
     return np.ascontiguousarray(main), np.ascontiguousarray(t)
 
 
