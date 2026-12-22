@@ -292,9 +292,9 @@ class TestNeuronIVFFlat(unittest.TestCase):
             faiss.StandardNeuronResources(BACKEND), make_ivf(faiss.METRIC_L2, nlist=4)[0],
             config=ivf_config())
         index_lists.search(np.zeros((1, 32), dtype="float32"), 1)
-        _, _, n_segs, seg_blocks, _ = index_lists._layout  # ty: ignore[missing-attribute] (test reads internals)
+        _, _, n_segs, n_b, col_ids = index_lists._layout  # ty: ignore[missing-attribute] (test reads internals)
         self.assertGreater(n_segs, 4)
-        self.assertTrue((seg_blocks[:-1] == seg_blocks.max()).any())
+        self.assertTrue((col_ids[:n_segs * n_b * 512] == -1).any())
 
     def test_d_one_full_tile(self):
         self.do_exact(faiss.METRIC_L2, d=126, nq=150)
@@ -430,6 +430,108 @@ class TestNeuronSimulator(unittest.TestCase):
         index = faiss.NeuronIndexIVFFlat(res, cpu, config=ivf_config())
         index.nprobe = cpu.nprobe = 2
         np.testing.assert_array_equal(index.search(xq, 10)[1], cpu.search(xq, 10)[1])
+
+    def test_IP_lnc2_full_segment_no_tail(self):
+        # LNC=2 two-program grid + full IP segment dropping the 2 zero metric rows (d=128).
+        d, nb, nq, k = 128, 8192, 32, 10
+        _, xb, xq = get_dataset_2(d, 0, nb, nq)
+        res = faiss.StandardNeuronResources("simulate", lnc=2)
+        config = faiss.NeuronIndexFlatConfig()
+        config.storage_dtype = "float32"
+        config.chunk_w = 1024
+        config.segment = 4096
+        index = faiss.NeuronIndexFlatIP(res, d, config)
+        index.add(xb)
+        D, I = index.search(xq, k)
+        ref = faiss.IndexFlatIP(d)
+        ref.add(xb)
+        Dref, Iref = ref.search(xq, k)
+        np.testing.assert_array_equal(I, Iref)
+        np.testing.assert_allclose(D, Dref, rtol=1e-4, atol=1e-3)
+
+    def test_L2_lnc2(self):
+        d, nb, nq, k = 128, 4096, 32, 10
+        _, xb, xq = get_dataset_2(d, 0, nb, nq)
+        res = faiss.StandardNeuronResources("simulate", lnc=2)
+        config = faiss.NeuronIndexFlatConfig()
+        config.storage_dtype = "float32"
+        config.chunk_w = 1024
+        config.segment = 4096
+        index = faiss.NeuronIndexFlatL2(res, d, config)
+        index.add(xb)
+        ref = faiss.IndexFlatL2(d)
+        ref.add(xb)
+        np.testing.assert_array_equal(index.search(xq, k)[1], ref.search(xq, k)[1])
+
+    def test_duplicate_ties_nc_find_index8(self):
+        # Exact match between nki.simulate and flash_topk_emulated on tied scores.
+        from faiss.neuron_kernels import flash_topk_kernel
+        d, nq, S, k8, chunk_w = 16, 16, 1024, 16, 512
+        q_t = np.ones((d, nq), dtype=np.float32)
+        db_t = np.zeros((d, S), dtype=np.float32)
+        db_t[0, :32] = 5.0
+        db_t[0, 512:544] = 5.0
+        v_sim, i_sim = nki.simulate(flash_topk_kernel)(q_t, db_t, k8=k8, chunk_w=chunk_w, kc=8)
+        v_emu, i_emu = flash_topk_emulated(q_t, db_t, k8=k8, chunk_w=chunk_w, kc=8)
+        np.testing.assert_array_equal(np.asarray(v_sim), v_emu)
+        np.testing.assert_array_equal(np.asarray(i_sim), i_emu)
+
+    def test_ivf_bf16_dma_transpose(self):
+        # Exercises bf16 single-DMA indirect dma_transpose with full tile + tail (d=130).
+        cpu, _xb, xq = make_ivf(faiss.METRIC_L2, d=130, nb=1200, nlist=2)
+        xq = xq[:20]
+        res = faiss.StandardNeuronResources("simulate")
+        index = faiss.NeuronIndexIVFFlat(res, cpu, config=ivf_config("bfloat16"))
+        index.nprobe = cpu.nprobe = 2
+        self.assertGreater(recall(index.search(xq, 10)[1], cpu.search(xq, 10)[1]), 0.95)
+
+    def test_ivf_bf16_lnc2(self):
+        cpu, _xb, xq = make_ivf(faiss.METRIC_INNER_PRODUCT, d=126, nb=2400, nlist=4)
+        xq = xq[:32]
+        res = faiss.StandardNeuronResources("simulate", lnc=2)
+        index = faiss.NeuronIndexIVFFlat(res, cpu, config=ivf_config("bfloat16"))
+        index.nprobe = cpu.nprobe = 2
+        self.assertGreater(recall(index.search(xq, 10)[1], cpu.search(xq, 10)[1]), 0.95)
+
+
+class TestNeuronKernelLints(unittest.TestCase):
+    """Static NKI ISA and LNC1 HBM-pair safety checks on neuron_kernels.py."""
+
+    def test_static_isa_and_hbm_rules(self):
+        import ast
+        from pathlib import Path
+        kpath = Path(faiss.__file__).resolve().parent / "neuron_kernels.py"
+        src = kpath.read_text()
+        lines = src.splitlines()
+        tree = ast.parse(src, filename=str(kpath))
+
+        def attr_name(node):
+            if isinstance(node, ast.Attribute):
+                return node.attr
+            return node.id if isinstance(node, ast.Name) else None
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "shared_hbm":
+                self.assertIn("hbm-lint: allowed", lines[node.lineno - 1],
+                              f"unguarded nl.shared_hbm at line {node.lineno}")
+            if not isinstance(node, ast.Call):
+                continue
+            fn = attr_name(node.func)
+            if fn == "nc_matmul":
+                dst = next((kw.value for kw in node.keywords if kw.arg == "dst"),
+                           node.args[0] if node.args else None)
+                sliced = isinstance(dst, ast.Subscript) or (
+                    isinstance(dst, ast.Call) and attr_name(dst.func) == "ap")
+                if sliced:
+                    self.assertTrue(
+                        any(kw.arg == "accumulate" for kw in node.keywords),
+                        f"nc_matmul into PSUM slice without explicit accumulate at line {node.lineno}",
+                    )
+            elif fn == "tensor_tensor":
+                op = next((kw.value for kw in node.keywords if kw.arg == "op"),
+                          node.args[3] if len(node.args) > 3 else None)
+                self.assertNotEqual(attr_name(op), "divide",
+                                    f"tensor_tensor op=divide at line {node.lineno}")
 
 
 if __name__ == "__main__":
